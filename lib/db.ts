@@ -191,6 +191,16 @@ export function db(): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_pool_blocks_ts ON pool_blocks(ts);
 
+    -- Dificuldade e recompensa media por bloco de cada dia, do mempool.space.
+    -- Dao o valor justo de um TH/s no dia, a regua para comparar os modos de
+    -- pagamento. A fonte so devolve uns tres meses; guardar aqui preserva a
+    -- base de calculo quando um modo dura mais que isso.
+    CREATE TABLE IF NOT EXISTS rede_dias (
+      date             TEXT PRIMARY KEY,
+      dificuldade      REAL NOT NULL,
+      recompensa_media REAL NOT NULL
+    );
+
     -- Peso de cada maquina em cada dia: a soma das leituras de 10 minutos.
     -- Os snapshots sao podados aos 45 dias e, sem isto, o rateio da receita
     -- por maquina voltava a ser por cabeca para todo dia mais antigo.
@@ -200,6 +210,30 @@ export function db(): DatabaseSync {
       peso     REAL    NOT NULL,
       amostras INTEGER NOT NULL,
       PRIMARY KEY (date, worker)
+    );
+
+    -- Hashrate de cada maquina em cada dia, so nas leituras em que ela estava
+    -- ligada. E a base do desconto por entrega abaixo do nominal: o tempo
+    -- parado ja tem credito proprio, e misturar os zeros dele na media cobraria
+    -- a mesma hora duas vezes. Gravado pelo mesmo motivo do peso diario — a
+    -- poda leva os snapshots aos 45 dias e a fatura fecha depois.
+    CREATE TABLE IF NOT EXISTS worker_daily_running (
+      date     TEXT    NOT NULL,
+      worker   TEXT    NOT NULL,
+      soma     REAL    NOT NULL,
+      amostras INTEGER NOT NULL,
+      PRIMARY KEY (date, worker)
+    );
+
+    -- Hashrate da conta em cada pool, somado leitura a leitura. Os snapshots
+    -- juntam as maquinas das duas pools pelo nome; sem isto, o dia em que a
+    -- fazenda se divide entre elas nao teria como ser comparado.
+    CREATE TABLE IF NOT EXISTS pool_daily_hash (
+      pool     TEXT    NOT NULL,
+      date     TEXT    NOT NULL,
+      soma     REAL    NOT NULL,
+      amostras INTEGER NOT NULL,
+      PRIMARY KEY (pool, date)
     );
 
     CREATE TABLE IF NOT EXISTS miner_health (
@@ -530,6 +564,89 @@ export function persistirPesosDiarios(sinceDays: number): number {
     throw e;
   }
   return linhas.length;
+}
+
+/**
+ * Grava a media diaria de cada maquina ligada, a partir dos snapshots.
+ *
+ * "Ligada" e o mesmo criterio da tela: hashrate de 10 minutos acima de zero e
+ * share recente, no limite de offline configurado. Mesma regra de troca do
+ * peso diario: so substitui com pelo menos tantas amostras quanto a gravada,
+ * para o dia cortado pela poda nao trocar um dia inteiro por um pedaco.
+ */
+export function persistirMediaLigada(sinceDays: number, offlineMs: number): number {
+  const conn = db();
+  const hoje = new Date().toLocaleDateString('sv-SE');
+  const linhas = conn
+    .prepare(
+      `SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime') AS d,
+              worker, SUM(hashrate_10m) AS soma, COUNT(*) AS amostras
+       FROM snapshots
+       WHERE ts >= ? AND hashrate_10m > 0 AND (last_active IS NULL OR ts - last_active <= ?)
+       GROUP BY d, worker`,
+    )
+    .all(Date.now() - sinceDays * 86_400_000, offlineMs) as {
+    d: string;
+    worker: string;
+    soma: number;
+    amostras: number;
+  }[];
+  const stmt = conn.prepare(
+    `INSERT INTO worker_daily_running (date, worker, soma, amostras) VALUES (?, ?, ?, ?)
+     ON CONFLICT(date, worker) DO UPDATE SET soma = excluded.soma, amostras = excluded.amostras
+     WHERE excluded.amostras >= worker_daily_running.amostras`,
+  );
+  conn.exec('BEGIN');
+  try {
+    for (const r of linhas) if (r.d < hoje) stmt.run(r.d, r.worker, r.soma, r.amostras);
+    conn.exec('COMMIT');
+  } catch (e) {
+    conn.exec('ROLLBACK');
+    throw e;
+  }
+  return linhas.length;
+}
+
+/** Soma a leitura de hashrate de cada pool no dia local de `ts`. */
+export function acumularHashPorPool(ts: number, porPool: { pool: string; th: number }[]): void {
+  const stmt = db().prepare(
+    `INSERT INTO pool_daily_hash (pool, date, soma, amostras)
+     VALUES (?, strftime('%Y-%m-%d', ? / 1000, 'unixepoch', 'localtime'), ?, 1)
+     ON CONFLICT(pool, date) DO UPDATE SET soma = soma + excluded.soma, amostras = amostras + 1`,
+  );
+  for (const p of porPool) if (Number.isFinite(p.th) && p.th >= 0) stmt.run(p.pool, ts, p.th);
+}
+
+/** Hashrate medio de cada pool em cada dia: pool -> dia -> media e leituras. */
+export function hashDiarioPorPool(desde: string): Map<string, Map<string, { th: number; amostras: number }>> {
+  const rows = db()
+    .prepare('SELECT pool, date, soma, amostras FROM pool_daily_hash WHERE date >= ? AND amostras > 0')
+    .all(desde) as { pool: string; date: string; soma: number; amostras: number }[];
+  const out = new Map<string, Map<string, { th: number; amostras: number }>>();
+  for (const r of rows) {
+    const m = out.get(r.pool) ?? new Map();
+    m.set(r.date, { th: r.soma / r.amostras, amostras: r.amostras });
+    out.set(r.pool, m);
+  }
+  return out;
+}
+
+/** Media de cada maquina ligada no mes (dias fechados), e quantos dias entraram. */
+export function mediaLigadaDoMes(month: string): Map<string, { media: number; amostras: number; dias: number }> {
+  const rows = db()
+    .prepare(
+      `SELECT worker, SUM(soma) AS soma, SUM(amostras) AS amostras, COUNT(*) AS dias
+       FROM worker_daily_running WHERE date LIKE ? AND amostras > 0 GROUP BY worker`,
+    )
+    .all(`${month}-%`) as { worker: string; soma: number; amostras: number; dias: number }[];
+  return new Map(rows.map((r) => [r.worker, { media: r.soma / r.amostras, amostras: r.amostras, dias: r.dias }]));
+}
+
+/** Hashrate horario da conta na pool, em TH/s. Esta serie nao e podada. */
+export function contaHoraria(since: number, until: number): { ts: number; h: number }[] {
+  return db()
+    .prepare(`SELECT ts, hashrate AS h FROM pool_chart WHERE interval = 'hour' AND ts >= ? AND ts < ? ORDER BY ts`)
+    .all(since, until) as { ts: number; h: number }[];
 }
 
 /** Cotacao media do BTC em cada dia observado, em BRL. */
@@ -1189,6 +1306,91 @@ export function temBlocos(pool: string): boolean {
     | { x: number }
     | undefined;
   return r !== undefined;
+}
+
+/**
+ * Em que dia de pagamento cada bloco entra. Sem janela, e o dia local em que
+ * o bloco foi achado; com ela, o dia (UTC ou local) do instante do bloco mais
+ * o atraso ate a pool credita-lo.
+ */
+export interface JanelaDeBlocos {
+  atrasoHoras: number;
+  utc: boolean;
+}
+
+function diaDoBloco(coluna: string, janela?: JanelaDeBlocos): string {
+  const segundos = `${coluna} / 1000 + ${Math.round((janela?.atrasoHoras ?? 0) * 3600)}`;
+  return janela?.utc
+    ? `strftime('%Y-%m-%d', ${segundos}, 'unixepoch')`
+    : `strftime('%Y-%m-%d', ${segundos}, 'unixepoch', 'localtime')`;
+}
+
+/** Blocos da pool por dia de pagamento, com a recompensa somada (subsidio + taxas). */
+export function blocosPorDia(
+  pool: string,
+  desde: string,
+  janela?: JanelaDeBlocos,
+): Map<string, { n: number; sats: number }> {
+  const rows = db()
+    .prepare(
+      `SELECT ${diaDoBloco('ts', janela)} AS d, COUNT(*) AS n, SUM(reward_sats) AS sats
+       FROM pool_blocks WHERE pool = ? GROUP BY d HAVING d >= ?`,
+    )
+    .all(pool, desde) as { d: string; n: number; sats: number }[];
+  return new Map(rows.map((r) => [r.d, { n: r.n, sats: r.sats }]));
+}
+
+/** Primeiro dia com bloco gravado desta pool: antes dele, a contagem nao existe. */
+export function primeiroDiaDeBlocos(pool: string, janela?: JanelaDeBlocos): string | null {
+  const r = db()
+    .prepare(`SELECT ${diaDoBloco('MIN(ts)', janela)} AS d FROM pool_blocks WHERE pool = ?`)
+    .get(pool) as { d: string | null } | undefined;
+  return r?.d ?? null;
+}
+
+export function gravarRedeDias(dias: { date: string; dificuldade: number; recompensaMedia: number }[]): void {
+  const conn = db();
+  const stmt = conn.prepare(
+    `INSERT INTO rede_dias (date, dificuldade, recompensa_media) VALUES (?, ?, ?)
+     ON CONFLICT(date) DO UPDATE SET dificuldade = excluded.dificuldade, recompensa_media = excluded.recompensa_media`,
+  );
+  conn.exec('BEGIN');
+  try {
+    for (const d of dias) stmt.run(d.date, d.dificuldade, d.recompensaMedia);
+    conn.exec('COMMIT');
+  } catch (e) {
+    conn.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+export function redeDias(desde: string): Map<string, { dificuldade: number; recompensaMedia: number }> {
+  const rows = db()
+    .prepare('SELECT date, dificuldade, recompensa_media AS r FROM rede_dias WHERE date >= ?')
+    .all(desde) as { date: string; dificuldade: number; r: number }[];
+  return new Map(rows.map((x) => [x.date, { dificuldade: x.dificuldade, recompensaMedia: x.r }]));
+}
+
+/**
+ * Hashrate medio entregue pela fazenda em cada dia, em TH/s, e quantas
+ * leituras a maquina mais vista teve. Dia com o coletor parado boa parte do
+ * tempo nao serve de base: a media de poucas leituras nao representa o dia.
+ */
+export function entregaMediaDiaria(desde: string): Map<string, { th: number; amostras: number }> {
+  const rows = db()
+    .prepare(
+      `SELECT date, SUM(peso * 1.0 / amostras) AS th, MAX(amostras) AS amostras
+       FROM worker_daily_weight WHERE date >= ? AND amostras > 0 GROUP BY date`,
+    )
+    .all(desde) as { date: string; th: number; amostras: number }[];
+  return new Map(rows.map((r) => [r.date, { th: r.th, amostras: r.amostras }]));
+}
+
+/** Ganho diario de uma pool com o total, do mais antigo ao mais novo. */
+export function ganhosDaPool(pool: string): { date: string; total: number; pps: number; pplns: number; solo: number }[] {
+  return db()
+    .prepare('SELECT date, total, pps, pplns, solo FROM profit_days_pool WHERE pool = ? ORDER BY date')
+    .all(pool) as { date: string; total: number; pps: number; pplns: number; solo: number }[];
 }
 
 export function persistedOutage(month: string): { downMs: number; observedFrom: number | null } | null {

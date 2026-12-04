@@ -11,7 +11,8 @@ const LINKS = [
   { href: '/wallet', label: 'CARTEIRA', key: 'F3' },
   { href: '/pnl', label: 'P&L', key: 'F4' },
   { href: '/network', label: 'REDE', key: 'F5' },
-  { href: '/settings', label: 'CONFIG', key: 'F6' },
+  { href: '/pools', label: 'POOLS', key: 'F6' },
+  { href: '/settings', label: 'CONFIG', key: 'F7' },
 ];
 
 const PHOSPHORS = [

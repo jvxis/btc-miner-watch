@@ -22,6 +22,8 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const month = url.searchParams.get('month') ?? '';
   const conta = (url.searchParams.get('conta') ?? 'nao informada').slice(0, 60);
+  // 1: tempo abaixo do nominal na fatia acordada; 2: maquinas que faltaram.
+  const opcao = url.searchParams.get('opcao') === '2' ? 2 : 1;
 
   if (!MONTH_RE.test(month)) {
     return Response.json({ error: 'Mes invalido — use o formato AAAA-MM' }, { status: 400 });
@@ -30,7 +32,8 @@ export async function GET(req: Request) {
   try {
     const dados = await payload();
     const anterior = mesAnterior(month);
-    const base = dados.bills.find((b) => b.month === anterior)?.downtime ?? null;
+    const billBase = dados.bills.find((b) => b.month === anterior);
+    const base = billBase?.downtime ?? null;
 
     if (!base) {
       return Response.json(
@@ -38,6 +41,13 @@ export async function GET(req: Request) {
         { status: 409 },
       );
     }
+    const falta =
+      opcao === 1 && !base.abaixoNominal
+        ? `Sem media por maquina gravada para ${anterior}: a opcao 1 nao tem base.`
+        : opcao === 2 && !base.gapNominal
+          ? `Sem serie horaria da conta para ${anterior}: a opcao 2 nao tem base.`
+          : null;
+    if (falta) return Response.json({ error: falta }, { status: 409 });
 
     const buffer = await montarPlanilha({
       month,
@@ -47,12 +57,14 @@ export async function GET(req: Request) {
       market: dados.market,
       settings: getSettings(),
       conta,
+      opcao,
+      naoCobrada: billBase?.naoCobrada ?? null,
     });
 
     return new Response(buffer, {
       headers: {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        'Content-Disposition': `attachment; filename="energia-${month}.xlsx"`,
+        'Content-Disposition': `attachment; filename="energia-${month}-opcao${opcao}.xlsx"`,
         'Cache-Control': 'no-store',
       },
     });

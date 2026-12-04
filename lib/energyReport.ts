@@ -21,6 +21,8 @@ import {
   paidByMonth,
   persistedDowntime,
   persistedOutage,
+  mediaLigadaDoMes,
+  contaHoraria,
 } from '@/lib/db';
 import { fetchMarket } from '@/lib/market';
 import {
@@ -105,6 +107,8 @@ export interface BillView {
   estimate: CostEstimate | null;
   /** indisponibilidade apurada nesta competencia */
   downtime: DowntimeReport | null;
+  /** energia de maquina que entrou no mes e ficou fora da fatura adiantada dele */
+  naoCobrada: EnergiaNaoCobrada | null;
 }
 
 function currentMonth(): string {
@@ -186,6 +190,14 @@ export async function payload() {
         ]),
     );
   };
+
+  // Contrato cheio de cada maquina cobravel: base dos descontos por entrega,
+  // que valoram a hora pelo mes inteiro mesmo quando a maquina entrou no meio.
+  const precoCheio = new Map(
+    settings.miners
+      .filter((x) => x.enabled && effectiveCostMode(settings, x) === 'fixedUsd')
+      .map((x) => [x.worker, x.fixedMonthlyUsd ?? settings.fixedMonthlyUsdPerMiner]),
+  );
 
   // Quanto o cobrador concedeu por cada competencia, lido dos abatimentos que
   // ele aplicou nas faturas. E este numero, e nao o que medimos, que altera o
@@ -277,6 +289,7 @@ export async function payload() {
           th: m.nominalTh,
         })),
       settings.performanceSplitPct,
+      precoCheio,
     );
     const creditEarnedSats = dtMes?.combinedCreditSats ?? 0;
 
@@ -333,6 +346,7 @@ export async function payload() {
       partial: month === now,
       estimate: est,
       downtime: dtMes,
+      naoCobrada: energiaNaoCobrada(settings, month, invoiceUsd, contratoDoMes),
     };
   });
 
@@ -403,6 +417,10 @@ export interface DowntimeReport {
   lowFleet: LowFleetReport;
   /** satoshis que deixaram de ser minerados por parada e desempenho */
   producaoPerdida: ProducaoPerdida | null;
+  /** opcao 1 de desconto: tempo abaixo do nominal, sem limite, na fatia acordada */
+  abaixoNominal: AbaixoNominalReport | null;
+  /** opcao 2 de desconto: maquinas equivalentes que faltaram para o nominal */
+  gapNominal: GapNominalReport | null;
 }
 
 /**
@@ -450,6 +468,65 @@ export interface LowFleetReport {
 }
 
 /**
+ * Opcao 1 de desconto: tempo abaixo do nominal, maquina a maquina.
+ *
+ * Sem limite: o 90% da fazenda serve ao alerta, nao a cobranca. Cada maquina
+ * vale a media dela so com leituras ligadas — o tempo parado ja e credito —
+ * contra o proprio nominal, vezes as horas em que ficou ligada. Maquina acima
+ * do nominal nao compensa outra abaixo. Entra a fatia acordada.
+ */
+export interface AbaixoNominalReport {
+  maquinas: {
+    worker: string;
+    label: string;
+    nominalTh: number;
+    mediaTh: number;
+    horasLigada: number;
+    /** horas-maquina equivalentes nao entregues: (1 - media/nominal) x horas ligada */
+    horasMaquina: number;
+    /** contrato cheio da maquina, US$/mes; 0 em cortesia */
+    contratoUsd: number;
+    usd: number;
+  }[];
+  horasMaquina: number;
+  usd: number;
+  fatiaPct: number;
+  parteUsd: number;
+  /** dias fechados com media gravada, menor que o mes quando o historico nao alcanca */
+  dias: number;
+}
+
+/**
+ * Opcao 2 de desconto: maquinas que faltaram para o nominal contratado.
+ *
+ * Pela media do mes no hashrate da conta, que e o que a pool de fato recebeu:
+ * aqui a maquina acima do nominal compensa a de baixo. O que falta, dividido
+ * pelo nominal de uma maquina, e quantas maquinas o mes rodou a menos; cada
+ * uma vale o contrato mensal cheio. As paradas ja sao parte dessa falta, entao
+ * o credito delas sai do total e so o restante vira linha nova.
+ */
+export interface GapNominalReport {
+  nominalMedioTh: number;
+  entregueMedioTh: number;
+  gapTh: number;
+  nominalPorMaquinaTh: number;
+  maquinasEquivalentes: number;
+  contratoPorMaquinaUsd: number;
+  totalUsd: number;
+  /** credito de parada do mesmo mes, que ja cobre parte da falta */
+  paradasUsd: number;
+  adicionalUsd: number;
+  horas: number;
+  porDia: { date: string; nominalTh: number; entregueTh: number; horas: number }[];
+}
+
+/** Energia do mes que a fatura adiantada nao incluiu: maquina que entrou depois de ela sair. */
+export interface EnergiaNaoCobrada {
+  usd: number;
+  maquinas: { worker: string; label: string; desde: number; dias: number; usd: number }[];
+}
+
+/**
  * Desconto proporcional ao tempo parado.
  *
  * Maquina parada nao consome energia, entao as horas de queda viram credito
@@ -465,6 +542,8 @@ function downtimeReport(
   /** nominal de cada maquina ativa e desde quando ela existe — inclui as em cortesia */
   entradas: { worker: string; desde: number; th: number }[],
   splitPct: number,
+  /** contrato mensal cheio de cada maquina cobravel, sem rateio de entrada */
+  precoCheio: Map<string, number>,
 ): DowntimeReport | null {
   const { start: startOfMonth, end: endOfMonth } = monthBounds(month);
   const hoursInMonth = (endOfMonth - startOfMonth) / 3_600_000;
@@ -615,8 +694,27 @@ function downtimeReport(
         })
       : null;
 
+  const abaixoNominal = calcularAbaixoNominal({
+    month,
+    hoursInMonth,
+    gravado,
+    entradas,
+    contractedByWorker,
+    precoCheio,
+    splitPct,
+  });
+  const gapNominal = calcularGapNominal({
+    since: startOfMonth,
+    until,
+    entradas,
+    precoCheio,
+    paradasUsd: combinedCreditUsd,
+  });
+
   return {
     producaoPerdida,
+    abaixoNominal,
+    gapNominal,
     since: startOfMonth,
     measuredPeriods,
     individualPeriods,
@@ -708,6 +806,139 @@ function calcularProducaoPerdida(p: {
     desempenhoSats: totalSats - paradasSats,
     abatimentoSats: p.abatimentoSats,
   };
+}
+
+function calcularAbaixoNominal(p: {
+  month: string;
+  hoursInMonth: number;
+  gravado: Map<string, { downMs: number; coverageMs: number }>;
+  entradas: { worker: string; desde: number; th: number }[];
+  contractedByWorker: Map<string, { label: string; monthlyUsd: number }>;
+  precoCheio: Map<string, number>;
+  splitPct: number;
+}): AbaixoNominalReport | null {
+  const medias = mediaLigadaDoMes(p.month);
+  if (medias.size === 0) return null;
+  const maquinas: AbaixoNominalReport['maquinas'] = [];
+  let dias = 0;
+  for (const e of p.entradas) {
+    const m = medias.get(e.worker);
+    const g = p.gravado.get(e.worker);
+    if (!m || !g || e.th <= 0) continue;
+    dias = Math.max(dias, m.dias);
+    // As horas ligadas vem da mesma medicao do credito: observado menos parado.
+    const horasLigada = Math.max(0, (g.coverageMs - g.downMs) / 3_600_000);
+    const horasMaquina = Math.max(0, 1 - m.media / e.th) * horasLigada;
+    // Maquina em cortesia no mes nao tem contrato, entao nao tem o que abater.
+    const cfg = p.contractedByWorker.get(e.worker);
+    const contratoUsd = cfg && cfg.monthlyUsd > 0 ? (p.precoCheio.get(e.worker) ?? 0) : 0;
+    maquinas.push({
+      worker: e.worker,
+      label: cfg?.label ?? e.worker,
+      nominalTh: e.th,
+      mediaTh: m.media,
+      horasLigada,
+      horasMaquina,
+      contratoUsd,
+      usd: (contratoUsd / p.hoursInMonth) * horasMaquina,
+    });
+  }
+  if (maquinas.length === 0) return null;
+  const usd = maquinas.reduce((a, x) => a + x.usd, 0);
+  const fatiaPct = Math.min(100, Math.max(0, p.splitPct));
+  return {
+    maquinas: maquinas.sort((a, b) => a.label.localeCompare(b.label)),
+    horasMaquina: maquinas.reduce((a, x) => a + x.horasMaquina, 0),
+    usd,
+    fatiaPct,
+    parteUsd: (usd * fatiaPct) / 100,
+    dias,
+  };
+}
+
+function calcularGapNominal(p: {
+  since: number;
+  until: number;
+  entradas: { worker: string; desde: number; th: number }[];
+  precoCheio: Map<string, number>;
+  paradasUsd: number;
+}): GapNominalReport | null {
+  const pontos = contaHoraria(p.since, p.until);
+  // Menos de um dia de serie nao sustenta uma media de mes.
+  if (pontos.length < 24 || p.entradas.length === 0) return null;
+  const nominalEm = (t: number) => p.entradas.reduce((a, m) => a + (m.desde <= t ? m.th : 0), 0);
+
+  let somaNominal = 0;
+  let somaEntregue = 0;
+  const dias = new Map<string, { n: number; e: number; h: number }>();
+  for (const x of pontos) {
+    const n = nominalEm(x.ts);
+    somaNominal += n;
+    somaEntregue += x.h;
+    const d = new Date(x.ts).toLocaleDateString('sv-SE');
+    const acc = dias.get(d) ?? { n: 0, e: 0, h: 0 };
+    acc.n += n;
+    acc.e += x.h;
+    acc.h += 1;
+    dias.set(d, acc);
+  }
+  const nominalMedioTh = somaNominal / pontos.length;
+  const entregueMedioTh = somaEntregue / pontos.length;
+  const gapTh = Math.max(0, nominalMedioTh - entregueMedioTh);
+
+  const nominalPorMaquinaTh = p.entradas.reduce((a, m) => a + m.th, 0) / p.entradas.length;
+  const precos = [...p.precoCheio.values()].filter((v) => v > 0);
+  const contratoPorMaquinaUsd = precos.length ? precos.reduce((a, v) => a + v, 0) / precos.length : 0;
+  const maquinasEquivalentes = nominalPorMaquinaTh > 0 ? gapTh / nominalPorMaquinaTh : 0;
+  const totalUsd = maquinasEquivalentes * contratoPorMaquinaUsd;
+
+  return {
+    nominalMedioTh,
+    entregueMedioTh,
+    gapTh,
+    nominalPorMaquinaTh,
+    maquinasEquivalentes,
+    contratoPorMaquinaUsd,
+    totalUsd,
+    paradasUsd: p.paradasUsd,
+    adicionalUsd: Math.max(0, totalUsd - p.paradasUsd),
+    horas: pontos.length,
+    porDia: [...dias.entries()].map(([date, v]) => ({
+      date,
+      nominalTh: v.n / v.h,
+      entregueTh: v.e / v.h,
+      horas: v.h,
+    })),
+  };
+}
+
+/**
+ * Energia de maquina que entrou no meio do mes.
+ *
+ * A fatura sai adiantada, antes de o mes comecar, entao quem entrou depois
+ * ficou de fora dela e e cobrado na seguinte. Se a fatura registrada do mes ja
+ * cobre o contrato inteiro, o host incluiu, e nao ha o que somar.
+ */
+function energiaNaoCobrada(
+  settings: Settings,
+  month: string,
+  invoiceUsd: number | null,
+  contratoDoMes: number,
+): EnergiaNaoCobrada | null {
+  if (invoiceUsd !== null && invoiceUsd >= contratoDoMes - 0.5) return null;
+  const { start, end } = monthBounds(month);
+  const maquinas: EnergiaNaoCobrada['maquinas'] = [];
+  for (const m of settings.miners) {
+    if (!m.enabled || effectiveCostMode(settings, m) !== 'fixedUsd') continue;
+    const desde = m.startedAt ?? m.firstHashAt ?? m.addedAt ?? null;
+    // Uma hora de folga: maquina que ja rodava na virada estava na fatura.
+    if (desde === null || desde <= start + 3_600_000 || desde >= end) continue;
+    const usd = minerMonthlyUsd(settings, m, start, end);
+    if (usd <= 0.005) continue;
+    maquinas.push({ worker: m.worker, label: m.label || m.worker, desde, dias: (end - desde) / 86_400_000, usd });
+  }
+  if (maquinas.length === 0) return null;
+  return { usd: maquinas.reduce((a, x) => a + x.usd, 0), maquinas };
 }
 
 /** Uma faixa de maquinas com o mesmo valor na competencia, para o documento. */

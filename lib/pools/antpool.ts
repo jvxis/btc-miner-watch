@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { ganhosDaPool } from '../db';
 import { num, rateToTh } from './util';
 import { PoolError, type PoolProvider, type PoolWorker } from './types';
 
@@ -155,6 +156,9 @@ interface Pagina<T> {
 
 interface AntWorkerList {
   workerId: string;
+  /** media de 1 hora de verdade */
+  hsLast1hour?: string | number;
+  /** apesar do nome, repete a leitura de 10 minutos */
   hsLast1h?: string | number;
   hsLast1d?: string | number;
   rejectRatio?: string | number;
@@ -253,7 +257,9 @@ export const antpool: PoolProvider = {
         name,
         pool: 'antpool' as const,
         h10m,
-        h1h: w.hsLast1h !== undefined ? rateToTh(w.hsLast1h, MHS) : rateToTh(c?.last1h, MHS),
+        // `hsLast1h` repete o valor de 10 minutos; somado a media de 1 hora da
+        // ViaBTC na migracao, a media de 1 hora da fazenda sai bem acima do real.
+        h1h: w.hsLast1hour !== undefined ? rateToTh(w.hsLast1hour, MHS) : rateToTh(c?.last1h, MHS),
         h24h: w.hsLast1d !== undefined ? rateToTh(w.hsLast1d, MHS) : rateToTh(c?.last1d, MHS),
         rejectPct: rejeicaoPct(w.rejectRatio),
         lastActive,
@@ -319,9 +325,22 @@ export const antpool: PoolProvider = {
   async profitSummary() {
     const { userId } = credenciais();
     const a = await post<{ earnTotal: string }>('account.htm', { coin: COIN, userId });
-    // A AntPool paga em FPPS: tudo e pagamento por share, como o PPS da ViaBTC.
+    // A conta escolhe o modo (FPPS, PPLNS ou Solo) e o resumo nao diz qual.
+    // A divisao sai dos dias ja gravados; sem nenhum, fica so o total.
     const total = num(a.earnTotal);
-    return { total, pps: total, pplns: 0, solo: 0 };
+    const dias = ganhosDaPool('antpool');
+    const soma = dias.reduce(
+      (acc, d) => ({ pps: acc.pps + d.pps, pplns: acc.pplns + d.pplns, solo: acc.solo + d.solo }),
+      { pps: 0, pplns: 0, solo: 0 },
+    );
+    const base = soma.pps + soma.pplns + soma.solo;
+    if (base <= 0) return { total, pps: 0, pplns: 0, solo: 0 };
+    return {
+      total,
+      pps: (total * soma.pps) / base,
+      pplns: (total * soma.pplns) / base,
+      solo: (total * soma.solo) / base,
+    };
   },
 
   async profitHistory(days) {

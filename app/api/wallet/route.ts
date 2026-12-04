@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { compararModos } from '@/lib/comparacaoModo';
 import { payments, profitDays } from '@/lib/db';
 import { dailyCostResolver } from '@/lib/energy';
 import { fetchMarket } from '@/lib/market';
@@ -71,6 +72,14 @@ export async function GET(req: Request) {
     });
 
     const somados = resumos.filter((r) => r !== null);
+
+    // So leitura do banco; se algo faltar, a Carteira segue sem o painel.
+    let comparacaoModo: ReturnType<typeof compararModos> | null = null;
+    try {
+      comparacaoModo = compararModos(settings);
+    } catch (e) {
+      console.error('[miner-watch] falha na comparacao de modos:', (e as Error).message);
+    }
     return NextResponse.json(
       {
         account: {
@@ -84,6 +93,8 @@ export async function GET(req: Request) {
         accounts: lidas.map((c) => ({ pool: c.pool, name: c.name, balanceBtc: c.balanceBtc })),
         // O que a pool pagou no ultimo dia fechado diz o modo; a API nao tem campo para isso.
         modos: modosAtivos(settings),
+        // O modo atual contra o outro, no mesmo hashrate e nos mesmos dias.
+        comparacaoModo,
         balances: [{ coin: 'BTC', amount: lidas.reduce((s, c) => s + c.balanceBtc, 0) }],
         summary:
           somados.length > 0

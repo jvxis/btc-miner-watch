@@ -9,6 +9,8 @@ import {
   logEvent,
   markDegraded,
   persistMonthlyDowntime,
+  persistirMediaLigada,
+  acumularHashPorPool,
   persistirPesosDiarios,
   recentHashrates,
   pruneOldData,
@@ -20,6 +22,7 @@ import {
   type SnapshotRow,
 } from './db';
 import { sincronizarBlocos } from './blocks';
+import { sincronizarRede } from './rede';
 import { fetchMarket } from './market';
 import { GRACE_SEM_SHARE_MS, hashrateRef, isDegraded, isOffline, pisosDeParada } from './health';
 import { avisosAbertos, despacharAvisos, sendTelegram, type Aviso } from './notify';
@@ -94,7 +97,7 @@ export async function pollOnce(): Promise<PollStatus> {
   const ts = Date.now();
 
   try {
-    const { workers, account, falhas } = await lerMaquinas(getSettings());
+    const { workers, account, falhas, porPool } = await lerMaquinas(getSettings());
 
     const rows: SnapshotRow[] = workers.map((w) => ({
       worker: w.name,
@@ -107,6 +110,12 @@ export async function pollOnce(): Promise<PollStatus> {
     }));
 
     writeSnapshots(ts, rows);
+    // Base do comparativo das pools: quanto cada uma recebeu de hashrate no dia.
+    try {
+      acumularHashPorPool(ts, porPool);
+    } catch (e) {
+      console.error('[miner-watch] falha ao gravar hashrate por pool:', (e as Error).message);
+    }
     syncMiners(rows.map((r) => ({ worker: r.worker, hashing: r.h10m > 0 })));
 
     const settings = getSettings();
@@ -439,10 +448,22 @@ export async function pollOnce(): Promise<PollStatus> {
       } catch (e) {
         console.error('[miner-watch] falha ao gravar pesos diarios:', (e as Error).message);
       }
+      // Media de cada maquina ligada, base do desconto por entrega abaixo do
+      // nominal na fatura do mes seguinte.
+      try {
+        persistirMediaLigada(tick === 1 ? 46 : 3, getSettings().alertOfflineMinutes * 60_000);
+      } catch (e) {
+        console.error('[miner-watch] falha ao gravar media ligada:', (e as Error).message);
+      }
     }
     if (tick % 1440 === 0) {
       // A poda so vem depois de os pesos do periodo estarem gravados.
       persistirPesosDiarios(46);
+      try {
+        persistirMediaLigada(46, getSettings().alertOfflineMinutes * 60_000);
+      } catch (e) {
+        console.error('[miner-watch] falha ao gravar media ligada:', (e as Error).message);
+      }
       pruneOldData();
     }
 
@@ -474,6 +495,16 @@ export async function pollOnce(): Promise<PollStatus> {
         }
       } catch (e) {
         console.error('[miner-watch] falha ao sincronizar blocos:', (e as Error).message);
+      }
+    }
+
+    // Dificuldade e recompensa media do dia, regua da comparacao entre modos
+    // de pagamento. Mudam devagar: a cada 6 horas basta.
+    if (tick === 1 || tick % 360 === 0) {
+      try {
+        await sincronizarRede();
+      } catch (e) {
+        console.error('[miner-watch] falha ao ler dados da rede:', (e as Error).message);
       }
     }
 

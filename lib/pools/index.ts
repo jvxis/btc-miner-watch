@@ -100,6 +100,8 @@ export interface LeituraMaquinas {
   account: PoolHashrate;
   /** pools que falharam neste ciclo, com o motivo */
   falhas: { pool: PoolId; erro: string }[];
+  /** hashrate de 10 minutos da conta em cada pool que respondeu */
+  porPool: { pool: PoolId; th: number }[];
 }
 
 /**
@@ -141,7 +143,12 @@ export async function lerMaquinas(settings: Settings): Promise<LeituraMaquinas> 
   }
 
   if (ok.length === 1 && pools.length === 1) {
-    return { workers: ok[0].workers, account: ok[0].account, falhas };
+    return {
+      workers: ok[0].workers,
+      account: ok[0].account,
+      falhas,
+      porPool: [{ pool: ok[0].pool, th: ok[0].account.h10m }],
+    };
   }
 
   let workers = juntar(ok.map((o) => o.workers));
@@ -166,6 +173,7 @@ export async function lerMaquinas(settings: Settings): Promise<LeituraMaquinas> 
       inactive: workers.length - ativas,
     },
     falhas,
+    porPool: ok.map((o) => ({ pool: o.pool, th: o.account.h10m })),
   };
 }
 

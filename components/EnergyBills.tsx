@@ -44,6 +44,18 @@ interface DowntimeReport {
   combinedCreditSats: number;
   lowFleet: LowFleet;
   producaoPerdida: ProducaoPerdida | null;
+  /** opcao 1: tempo abaixo do nominal, maquina a maquina, na fatia acordada */
+  abaixoNominal?: { horasMaquina: number; usd: number; fatiaPct: number; parteUsd: number; dias: number } | null;
+  /** opcao 2: maquinas equivalentes que faltaram para o nominal contratado */
+  gapNominal?: {
+    nominalMedioTh: number;
+    entregueMedioTh: number;
+    gapTh: number;
+    maquinasEquivalentes: number;
+    totalUsd: number;
+    paradasUsd: number;
+    adicionalUsd: number;
+  } | null;
 }
 
 /** Satoshis que deixaram de ser minerados — receita, nao custo de energia. */
@@ -107,6 +119,92 @@ interface BillView {
   partial: boolean;
   estimate: CostEstimate | null;
   downtime: DowntimeReport | null;
+  /** energia de maquina que entrou no mes e ficou fora da fatura adiantada */
+  naoCobrada?: { usd: number; maquinas: { label: string; desde: number; dias: number; usd: number }[] } | null;
+}
+
+/**
+ * As duas formas de cobrar a entrega abaixo do nominal, lado a lado.
+ *
+ * O documento sai com uma so; este quadro existe para escolher qual mandar
+ * sabendo quanto cada uma vale. Paradas e energia nao cobrada sao iguais nas duas.
+ */
+function OpcoesDesconto({
+  month,
+  base,
+  contratoUsd,
+  btcUsd,
+}: {
+  month: string;
+  base: BillView | null;
+  contratoUsd: number;
+  btcUsd: number;
+}) {
+  const dt = base?.downtime;
+  if (!base || !dt) return null;
+  const naoCobrada = base.naoCobrada?.usd ?? 0;
+  const credito = dt.combinedCreditUsd;
+  const op1 = dt.abaixoNominal ?? null;
+  const op2 = dt.gapNominal ?? null;
+  const total = (desconto: number) => contratoUsd + naoCobrada - credito - desconto;
+  const emSats = (usd: number) => (btcUsd > 0 ? `${fmtNum(Math.round((usd / btcUsd) * 1e8))} sats` : '');
+  const linhas: [string, string, string][] = [
+    [`Contrato de ${mesLabel(month)}`, fmtUsd(contratoUsd), fmtUsd(contratoUsd)],
+    ...(naoCobrada > 0
+      ? ([
+          [
+            `(+) Energia de ${mesLabel(base.month)} nao cobrada (${base.naoCobrada!.maquinas.map((m) => m.label).join(', ')})`,
+            fmtUsd(naoCobrada),
+            fmtUsd(naoCobrada),
+          ],
+        ] as [string, string, string][])
+      : []),
+    [`(-) Paradas de ${mesLabel(base.month)}`, fmtUsd(-credito), fmtUsd(-credito)],
+    [
+      '(-) Abaixo do nominal',
+      op1 ? `${fmtUsd(-op1.parteUsd)} (${op1.fatiaPct}% de ${fmtUsd(op1.usd)})` : 'sem medicao',
+      op2 ? `${fmtUsd(-op2.adicionalUsd)} (${fmtNum(op2.maquinasEquivalentes, 2)} maq. − paradas)` : 'sem serie',
+    ],
+  ];
+  return (
+    <div className="mb-3 overflow-x-auto">
+      <table className="term">
+        <thead>
+          <tr>
+            <th>Fatura de {mesLabel(month)}</th>
+            <th>Opcao 1 · tempo abaixo do nominal</th>
+            <th>Opcao 2 · maquinas que faltaram</th>
+          </tr>
+        </thead>
+        <tbody>
+          {linhas.map(([k, a, b]) => (
+            <tr key={k}>
+              <td className="dim">{k}</td>
+              <td>{a}</td>
+              <td>{b}</td>
+            </tr>
+          ))}
+          <tr>
+            <td className="hot">A pagar</td>
+            <td className="hot">
+              {op1 ? `${fmtUsd(total(op1.parteUsd))} · ${emSats(total(op1.parteUsd))}` : '—'}
+            </td>
+            <td className="hot">
+              {op2 ? `${fmtUsd(total(op2.adicionalUsd))} · ${emSats(total(op2.adicionalUsd))}` : '—'}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p className="mt-1 text-[0.6rem] dimmer">
+        Opcao 1: cada maquina contra o proprio nominal, so com ela ligada, sem faixa de tolerancia; entra a fatia
+        acordada. Opcao 2: hashrate medio da conta contra o nominal contratado; a falta em maquinas vale o contrato
+        mensal cheio, e o credito das paradas sai dela para nao contar duas vezes.
+        {op2 &&
+          ` Em ${mesLabel(base.month)}: ${fmtNum(op2.entregueMedioTh, 0)} de ${fmtNum(op2.nominalMedioTh, 0)} TH/s, faltaram ${fmtNum(op2.gapTh, 0)} TH/s.`}
+        {' '}O texto abaixo usa a regra de 90% da fazenda; a planilha sai na opcao escolhida.
+      </p>
+    </div>
+  );
 }
 
 const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
@@ -1933,13 +2031,20 @@ export function EnergyBills({
               {/* Link direto em vez de fetch: o navegador baixa sozinho, e
                   download por script e justamente o que falha em contexto
                   inseguro, que e como este painel roda na rede privada. */}
-              <a
-                className="term-btn !py-[2px] !px-3 !text-[0.62rem]"
-                href={`/api/extrato-xlsx?month=${billExtrato.month}&conta=${encodeURIComponent(account || 'nao informada')}`}
-                title="Mesma fatura em planilha, com uma aba por medicao e a cotacao em celula editavel"
-              >
-                baixar planilha
-              </a>
+              {([1, 2] as const).map((op) => (
+                <a
+                  key={op}
+                  className="term-btn !py-[2px] !px-3 !text-[0.62rem]"
+                  href={`/api/extrato-xlsx?month=${billExtrato.month}&opcao=${op}&conta=${encodeURIComponent(account || 'nao informada')}`}
+                  title={
+                    op === 1
+                      ? 'Paradas + a fatia acordada do tempo abaixo do nominal, maquina a maquina'
+                      : 'Paradas + maquinas que faltaram para o nominal, pelo contrato mensal'
+                  }
+                >
+                  planilha opcao {op}
+                </a>
+              ))}
               <button
                 className="term-btn !py-[2px] !px-3 !text-[0.62rem]"
                 onClick={() => setExtratoMes(null)}
@@ -1948,6 +2053,13 @@ export function EnergyBills({
               </button>
             </div>
           </div>
+
+          <OpcoesDesconto
+            month={billExtrato.month}
+            base={billAnterior}
+            contratoUsd={data?.contractedUsdMonth ?? 0}
+            btcUsd={market?.btcUsd ?? 0}
+          />
 
           <pre className="doc overflow-x-auto p-3 text-[0.68rem] leading-[1.45] whitespace-pre">
             {textoExtrato}

@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import type { DowntimeMiner, DowntimeReport } from './energyReport';
+import type { DowntimeMiner, DowntimeReport, EnergiaNaoCobrada } from './energyReport';
 import type { Settings } from './types';
 
 /**
@@ -85,26 +85,36 @@ export interface DadosPlanilha {
   market: { btcUsd: number; usdBrl: number; updatedAt: number };
   settings: Settings;
   conta: string;
+  /**
+   * Como entra a entrega abaixo do nominal.
+   * 1: todo o tempo abaixo do nominal, maquina a maquina, na fatia acordada.
+   * 2: maquinas equivalentes que faltaram para o nominal, pelo contrato cheio.
+   */
+  opcao: 1 | 2;
+  /** energia da competencia anterior que a fatura adiantada dela nao cobrou */
+  naoCobrada: EnergiaNaoCobrada | null;
 }
 
 export async function montarPlanilha(d: DadosPlanilha): Promise<ArrayBuffer> {
   const { base, market } = d;
   const maquinas = [...base.miners].sort((a, b) => a.label.localeCompare(b.label));
-  const desempenho = [...base.lowFleet.byWorker].sort((a, b) => a.label.localeCompare(b.label));
   const precoUnitario = Math.max(...maquinas.map((m: DowntimeMiner) => m.monthlyUsd), 0);
-  const fatia = Math.min(100, Math.max(0, d.settings.performanceSplitPct)) / 100;
+  const op1 = base.abaixoNominal;
+  const op2 = base.gapNominal;
+  if (d.opcao === 1 && !op1) throw new Error(`Sem media por maquina gravada para ${d.baseMonth}.`);
+  if (d.opcao === 2 && !op2) throw new Error(`Sem serie horaria da conta para ${d.baseMonth}.`);
 
   // Linhas conhecidas de antemao, para as referencias entre abas fecharem.
   const P0 = 7;
   const P_TOTAL = P0 + maquinas.length;
   const D0 = 9;
-  const DN = D0 + desempenho.length - 1;
+  const DN = D0 + (op1?.maquinas.length ?? 1) - 1;
   const Q0 = 6;
 
   const creditoUsd = base.combinedCreditUsd;
-  const desempenhoUsd = base.lowFleet.suggestedUsd;
-  const parteDesempenho = desempenhoUsd * fatia;
-  const totalUsd = d.contratoUsd - creditoUsd - parteDesempenho;
+  const naoCobradaUsd = d.naoCobrada?.usd ?? 0;
+  const descontoUsd = d.opcao === 1 ? op1!.parteUsd : op2!.adicionalUsd;
+  const totalUsd = d.contratoUsd + naoCobradaUsd - creditoUsd - descontoUsd;
   const sats = (usd: number) => (market.btcUsd > 0 ? Math.round((usd / market.btcUsd) * 1e8) : 0);
 
   const wb = new ExcelJS.Workbook();
@@ -150,22 +160,40 @@ export async function montarPlanilha(d: DadosPlanilha): Promise<ArrayBuffer> {
   ws.getCell('B10').font = nota;
 
   cabecalhoDe(ws, 12, ['Composicao da fatura', 'US$', 'R$', 'Satoshis']);
-  const itens: [string, string, number, Partial<ExcelJS.Font>][] = [
+  const itens: [string, string | null, number, Partial<ExcelJS.Font>][] = [
     [`Contrato de energia de ${mesLabel(d.month)}`, 'C8*C9', d.contratoUsd, normal],
-    [`(-) Credito de indisponibilidade de ${mesLabel(d.baseMonth)}`, `-Paradas!E${P_TOTAL}`, -creditoUsd, vinculo],
-    [
-      `(-) ${d.settings.performanceSplitPct}% do tempo abaixo do nominal em ${mesLabel(d.baseMonth)}`,
-      '-Desempenho!D6',
-      -parteDesempenho,
-      vinculo,
-    ],
   ];
+  if (d.naoCobrada) {
+    itens.push([
+      `(+) Energia de ${mesLabel(d.baseMonth)} nao cobrada (maquina que entrou no mes)`,
+      null,
+      naoCobradaUsd,
+      normal,
+    ]);
+  }
+  const linhaCredito = 13 + itens.length;
+  itens.push([`(-) Credito de indisponibilidade de ${mesLabel(d.baseMonth)}`, `-Paradas!E${P_TOTAL}`, -creditoUsd, vinculo]);
+  itens.push(
+    d.opcao === 1
+      ? [
+          `(-) ${op1!.fatiaPct}% do tempo abaixo do nominal em ${mesLabel(d.baseMonth)}`,
+          '-Desempenho!D6',
+          -descontoUsd,
+          vinculo,
+        ]
+      : [
+          `(-) Hashrate abaixo do nominal contratado em ${mesLabel(d.baseMonth)}, alem das paradas`,
+          '-Desempenho!C12',
+          -descontoUsd,
+          vinculo,
+        ],
+  );
   let L = 13;
   for (const [rotulo, formula, valor, fonte] of itens) {
     ws.getCell(L, 2).value = rotulo;
     ws.getCell(L, 2).font = normal;
     const c = ws.getCell(L, 3);
-    c.value = { formula, result: valor };
+    c.value = formula ? { formula, result: valor } : valor;
     c.font = fonte;
     c.numFmt = USD;
     const r = ws.getCell(L, 4);
@@ -197,7 +225,7 @@ export async function montarPlanilha(d: DadosPlanilha): Promise<ArrayBuffer> {
   emoldurar(ws, LT, 2, 5, FUNDO_TOTAL);
 
   L = LT + 2;
-  ws.getCell(L, 2).value = `O QUE SUSTENTA CADA DESCONTO (medido em ${mesLabel(d.baseMonth)})`;
+  ws.getCell(L, 2).value = `O QUE SUSTENTA CADA LINHA (medido em ${mesLabel(d.baseMonth)})`;
   ws.getCell(L, 2).font = negrito;
   L += 1;
   cabecalhoDe(ws, L, ['Medicao', 'Quantidade', 'US$', 'Observacao']);
@@ -205,41 +233,60 @@ export async function montarPlanilha(d: DadosPlanilha): Promise<ArrayBuffer> {
   const horasCobraveis = base.miners
     .filter((m: DowntimeMiner) => m.monthlyUsd > 0)
     .reduce((a: number, m: DowntimeMiner) => a + m.downHours, 0);
-  const medicoes: [string, number, string | null, number | null, string][] = [
+  const DIAS = '#,##0.0" dias"';
+  const medicoes: [string, number, string, string | null, number | null, string][] = [];
+  for (const m of d.naoCobrada?.maquinas ?? []) {
+    medicoes.push([
+      `${m.label}: entrou em ${data(m.desde)}`,
+      m.dias,
+      DIAS,
+      null,
+      m.usd,
+      'fora da fatura adiantada do mes; contrato proporcional aos dias',
+    ]);
+  }
+  medicoes.push(
     [
       'Fazenda inteira parada (tempo de relogio)',
       base.combinedOutageHours,
-      `-C${LT - 2}`,
+      HORAS,
+      `-C${linhaCredito}`,
       creditoUsd,
       `${base.measuredPeriods.length} quedas, listadas na aba Quedas`,
     ],
-    ['Horas-maquina paradas (base do rateio)', base.totalDownHours, null, null, 'soma do tempo parado de cada maquina'],
-    [
-      `Tempo abaixo de ${base.lowFleet.thresholdPct}% do nominal`,
-      base.lowFleet.hours,
-      null,
-      null,
-      `${base.lowFleet.events.length} episodios, fora das quedas acima`,
-    ],
-    [
-      'Producao nao entregue',
-      base.lowFleet.lostEquivHours,
+    ['Horas-maquina paradas (base do rateio)', base.totalDownHours, HORAS, null, null, 'soma do tempo parado de cada maquina'],
+  );
+  if (d.opcao === 1) {
+    const abaixo = op1!.maquinas.filter((m) => m.horasMaquina > 0.005).length;
+    medicoes.push([
+      'Producao nao entregue abaixo do nominal',
+      op1!.horasMaquina,
+      HORAS,
       'Desempenho!D4',
-      desempenhoUsd,
-      `horas-maquina equivalentes; ${d.settings.performanceSplitPct}% entra na fatura`,
-    ],
-  ];
-  for (const [rotulo, qtd, formula, valor, obs] of medicoes) {
+      op1!.usd,
+      `${abaixo} maquinas abaixo do nominal; ${op1!.fatiaPct}% entra na fatura`,
+    ]);
+  } else {
+    medicoes.push([
+      'Maquinas equivalentes que faltaram',
+      op2!.maquinasEquivalentes,
+      '#,##0.00',
+      'Desempenho!C10',
+      op2!.totalUsd,
+      `faltaram ${op2!.gapTh.toFixed(0)} TH/s dos ${op2!.nominalMedioTh.toFixed(0)} TH/s contratados`,
+    ]);
+  }
+  for (const [rotulo, qtd, fmtQtd, formula, valor, obs] of medicoes) {
     ws.getCell(L, 2).value = rotulo;
     ws.getCell(L, 2).font = normal;
     const c = ws.getCell(L, 3);
     c.value = qtd;
     c.font = normal;
-    c.numFmt = HORAS;
-    if (formula && valor !== null) {
+    c.numFmt = fmtQtd;
+    if (valor !== null) {
       const v = ws.getCell(L, 4);
-      v.value = { formula, result: valor };
-      v.font = vinculo;
+      v.value = formula ? { formula, result: valor } : valor;
+      v.font = formula ? vinculo : normal;
       v.numFmt = USD;
     }
     ws.getCell(L, 5).value = obs;
@@ -257,14 +304,34 @@ export async function montarPlanilha(d: DadosPlanilha): Promise<ArrayBuffer> {
   ws.getCell(L, 2).value = 'A PROPOSTA';
   ws.getCell(L, 2).font = negrito;
   L += 1;
+  const textoEntrada = d.naoCobrada
+    ? [
+        `A fatura de ${mesLabel(d.baseMonth)} saiu adiantada, antes de ${d.naoCobrada.maquinas.map((m) => m.label).join(', ')}`,
+        'entrar em operacao. A energia dessa entrada entra aqui, proporcional aos dias em que rodou.',
+        '',
+      ]
+    : [];
+  const textoDesempenho =
+    d.opcao === 1
+      ? [
+          'O tempo abaixo do nominal e outra coisa. A maquina ficou ligada, consumiu a energia quase toda',
+          'e entregou menos — nao e devolucao de consumo, e servico contratado que nao foi entregue. Conta',
+          'todo o tempo abaixo do nominal, maquina a maquina e so com ela ligada, sem faixa de tolerancia.',
+          `Como a causa pode estar dos dois lados, a perda entra pela fatia combinada de ${op1!.fatiaPct}%.`,
+        ]
+      : [
+          `O contrato e de ${maquinas.length} maquinas de ${op2!.nominalPorMaquinaTh.toFixed(0)} TH/s. Na media do mes, a conta recebeu`,
+          `${op2!.entregueMedioTh.toFixed(0)} TH/s de ${op2!.nominalMedioTh.toFixed(0)} TH/s contratados: o equivalente a ${op2!.maquinasEquivalentes.toFixed(2)} maquinas a menos.`,
+          'Cada maquina que falta vale o contrato mensal dela. A conta e pelo total que chegou a pool, entao',
+          'maquina acima do nominal compensa a que ficou abaixo. As paradas ja sao parte dessa falta e saem',
+          'no credito acima; aqui entra so o restante, e nenhuma hora e descontada duas vezes.',
+        ];
   paragrafo(ws, L, [
+    ...textoEntrada,
     'O credito de indisponibilidade e devolucao de consumo: maquina parada nao gasta energia, entao',
     'as horas paradas saem do contrato do mes. Esse item nao esta em discussao.',
     '',
-    'O tempo abaixo do nominal e outra coisa. A maquina ficou ligada, consumiu a energia quase toda',
-    'e entregou menos — nao e devolucao de consumo, e servico contratado que nao foi entregue. Como',
-    `a causa pode estar dos dois lados, a perda entra pela ${d.settings.performanceSplitPct > 0 ? 'fatia combinada' : 'fatia definida'}`,
-    `de ${d.settings.performanceSplitPct}%, em linha separada.`,
+    ...textoDesempenho,
     '',
     'Todos os numeros vem de medicao propria a cada minuto, com data e hora, detalhada nas abas',
     'seguintes. O valor em satoshis vale para a cotacao declarada acima; na hora do pagamento a',
@@ -357,74 +424,172 @@ export async function montarPlanilha(d: DadosPlanilha): Promise<ArrayBuffer> {
   // ==================================================== aba DESEMPENHO
   const ws3 = wb.addWorksheet('Desempenho', { views: [{ showGridLines: false }] });
   ws3.getColumn('A').width = 3;
-  ws3.getColumn('B').width = 16;
-  ws3.getColumn('C').width = 24;
-  ws3.getColumn('D').width = 18;
-  ws3.getColumn('E').width = 40;
+  if (d.opcao === 1) {
+    const o = op1!;
+    ws3.getColumn('B').width = 16;
+    ws3.getColumn('C').width = 14;
+    ws3.getColumn('D').width = 16;
+    ws3.getColumn('E').width = 14;
+    ws3.getColumn('F').width = 18;
+    ws3.getColumn('G').width = 16;
+    ws3.getColumn('H').width = 16;
 
-  ws3.getCell('B2').value = `TEMPO ABAIXO DO NOMINAL — ${mesLabel(d.baseMonth).toUpperCase()}`;
-  ws3.getCell('B2').font = titulo;
-  ws3.getCell('B4').value = 'Producao nao entregue';
-  ws3.getCell('B4').font = negrito;
-  const pn = ws3.getCell('C4');
-  pn.value = { formula: `SUM(C${D0}:C${DN})`, result: base.lowFleet.lostEquivHours };
-  pn.font = negrito;
-  pn.numFmt = HORAS;
-  const pu = ws3.getCell('D4');
-  pu.value = { formula: `SUM(D${D0}:D${DN})`, result: desempenhoUsd };
-  pu.font = negrito;
-  pu.numFmt = USD;
-  ws3.getCell('E4').value = 'horas-maquina equivalentes';
-  ws3.getCell('E4').font = nota;
+    ws3.getCell('B2').value = `TEMPO ABAIXO DO NOMINAL — ${mesLabel(d.baseMonth).toUpperCase()}`;
+    ws3.getCell('B2').font = titulo;
+    ws3.getCell('B3').value =
+      `Media de cada maquina so com ela ligada, em ${o.dias} dias fechados. Todo tempo abaixo do nominal conta.`;
+    ws3.getCell('B3').font = nota;
 
-  ws3.getCell('B5').value = `Fazenda abaixo de ${base.lowFleet.thresholdPct}% do nominal`;
-  ws3.getCell('B5').font = normal;
-  const fb = ws3.getCell('C5');
-  fb.value = base.lowFleet.hours;
-  fb.font = normal;
-  fb.numFmt = HORAS;
-  ws3.getCell('E5').value = `${base.lowFleet.events.length} episodios, fora das janelas de queda total`;
-  ws3.getCell('E5').font = nota;
+    ws3.getCell('B4').value = 'Producao nao entregue';
+    ws3.getCell('B4').font = negrito;
+    const pn = ws3.getCell('C4');
+    pn.value = { formula: `SUM(F${D0}:F${DN})`, result: o.horasMaquina };
+    pn.font = negrito;
+    pn.numFmt = HORAS;
+    const pu = ws3.getCell('D4');
+    pu.value = { formula: `SUM(H${D0}:H${DN})`, result: o.usd };
+    pu.font = negrito;
+    pu.numFmt = USD;
+    ws3.getCell('E4').value = 'horas-maquina equivalentes';
+    ws3.getCell('E4').font = nota;
 
-  ws3.getCell('B6').value = `RATEIO ACORDADO: ${d.settings.performanceSplitPct}% da perda`;
-  ws3.getCell('B6').font = negrito;
-  const rt = ws3.getCell('D6');
-  rt.value = { formula: `D4*${fatia}`, result: parteDesempenho };
-  rt.font = destaque;
-  rt.numFmt = USD;
-  rt.fill = FUNDO_TOTAL;
-  rt.border = GRADE;
-  ws3.getCell('E6').value = 'e este valor que entra no Resumo';
-  ws3.getCell('E6').font = nota;
+    ws3.getCell('B5').value = 'Maquinas abaixo do nominal';
+    ws3.getCell('B5').font = normal;
+    ws3.getCell('C5').value = o.maquinas.filter((m) => m.horasMaquina > 0.005).length;
+    ws3.getCell('C5').font = normal;
+    ws3.getCell('E5').value = `de ${o.maquinas.length} medidas`;
+    ws3.getCell('E5').font = nota;
 
-  cabecalhoDe(ws3, 8, ['Maquina', 'Nao entregue (h-maquina)', 'Equivalente US$', '']);
-  linha = D0;
-  for (const w of desempenho) {
-    ws3.getCell(linha, 2).value = w.label;
-    ws3.getCell(linha, 2).font = normal;
-    const h = ws3.getCell(linha, 3);
-    h.value = w.lostEquivHours;
-    h.font = normal;
-    h.numFmt = HORAS;
-    const u = ws3.getCell(linha, 4);
-    u.value = w.usd;
-    u.font = normal;
-    u.numFmt = USD;
-    emoldurar(ws3, linha, 2, 5);
-    linha += 1;
+    ws3.getCell('B6').value = `RATEIO ACORDADO: ${o.fatiaPct}% da perda`;
+    ws3.getCell('B6').font = negrito;
+    const rt = ws3.getCell('D6');
+    rt.value = { formula: `D4*${o.fatiaPct / 100}`, result: o.parteUsd };
+    rt.font = destaque;
+    rt.numFmt = USD;
+    rt.fill = FUNDO_TOTAL;
+    rt.border = GRADE;
+    ws3.getCell('E6').value = 'e este valor que entra no Resumo';
+    ws3.getCell('E6').font = nota;
+
+    cabecalhoDe(ws3, 8, [
+      'Maquina',
+      'Nominal TH/s',
+      'Media ligada TH/s',
+      'Horas ligada',
+      'Nao entregue (h-maquina)',
+      'Contrato US$/mes',
+      'Equivalente US$',
+    ]);
+    let linha = D0;
+    for (const m of o.maquinas) {
+      const celulas: [number, ExcelJS.CellValue, string][] = [
+        [2, m.label, '@'],
+        [3, m.nominalTh, '#,##0'],
+        [4, m.mediaTh, '#,##0.0'],
+        [5, m.horasLigada, HORAS],
+        [6, { formula: `MAX(0,1-D${linha}/C${linha})*E${linha}`, result: m.horasMaquina }, HORAS],
+        [7, m.contratoUsd, USD],
+        [8, { formula: `F${linha}*G${linha}/Paradas!$C$4`, result: m.usd }, USD],
+      ];
+      for (const [col, valor, fmt] of celulas) {
+        const c = ws3.getCell(linha, col);
+        c.value = valor;
+        c.font = normal;
+        if (fmt !== '@') c.numFmt = fmt;
+      }
+      emoldurar(ws3, linha, 2, 8);
+      linha += 1;
+    }
+    paragrafo(ws3, DN + 2, [
+      'Maquina degradada consome a energia quase toda e entrega menos. Por isso este item nao e',
+      'devolucao de consumo como o credito de parada: e a parte do servico contratado que nao foi',
+      'entregue — tese diferente, e por isso vem separado.',
+      '',
+      'A media de cada maquina usa so as leituras com ela ligada, e as horas ligadas sao as observadas',
+      'menos as paradas da aba Paradas: o tempo parado ja e credito e nao entra aqui de novo.',
+      '',
+      'A perda e a fracao do nominal que faltou, vezes as horas ligada — uma maquina a 80% do nominal',
+      'por 100 horas perde 20 horas-equivalentes — e cada hora vale o contrato da propria maquina',
+      'dividido pelas horas do mes, o mesmo criterio do credito de parada.',
+    ]);
+  } else {
+    const o = op2!;
+    ws3.getColumn('B').width = 44;
+    ws3.getColumn('C').width = 16;
+    ws3.getColumn('D').width = 16;
+    ws3.getColumn('E').width = 16;
+    ws3.getColumn('F').width = 16;
+
+    ws3.getCell('B2').value = `HASHRATE ENTREGUE CONTRA O NOMINAL CONTRATADO — ${mesLabel(d.baseMonth).toUpperCase()}`;
+    ws3.getCell('B2').font = titulo;
+    ws3.getCell('B3').value =
+      `Media de ${o.horas} horas da serie horaria da conta na pool: o que a pool de fato recebeu.`;
+    ws3.getCell('B3').font = nota;
+
+    const TH = '#,##0.0" TH/s"';
+    const linhas: [number, string, ExcelJS.CellValue, string, Partial<ExcelJS.Font>, string][] = [
+      [4, 'Nominal contratado medio', o.nominalMedioTh, TH, normal, 'cada maquina conta desde que entrou'],
+      [5, 'Hashrate medio entregue na pool', o.entregueMedioTh, TH, normal, 'paradas incluidas'],
+      [6, 'Falta para o nominal', { formula: 'MAX(0,C4-C5)', result: o.gapTh }, TH, normal, ''],
+      [7, 'Nominal de uma maquina', o.nominalPorMaquinaTh, TH, normal, ''],
+      [8, 'Maquinas equivalentes que faltaram', { formula: 'C6/C7', result: o.maquinasEquivalentes }, '#,##0.00', negrito, 'o mes inteiro'],
+      [9, 'Contrato por maquina (US$/mes)', o.contratoPorMaquinaUsd, USD, normal, ''],
+      [10, 'Valor da falta', { formula: 'C8*C9', result: o.totalUsd }, USD, negrito, ''],
+      [11, '(-) Ja descontado como parada', { formula: `Paradas!E${P_TOTAL}`, result: creditoUsd }, USD, vinculo, 'credito da aba Paradas'],
+    ];
+    for (const [ln, rotulo, valor, fmt, fonte, obs] of linhas) {
+      ws3.getCell(ln, 2).value = rotulo;
+      ws3.getCell(ln, 2).font = fonte === vinculo ? normal : fonte;
+      const c = ws3.getCell(ln, 3);
+      c.value = valor;
+      c.font = fonte;
+      c.numFmt = fmt;
+      if (obs) {
+        ws3.getCell(ln, 4).value = obs;
+        ws3.getCell(ln, 4).font = nota;
+      }
+      emoldurar(ws3, ln, 2, 3);
+    }
+    ws3.getCell('B12').value = 'ADICIONAL QUE ENTRA NA FATURA';
+    ws3.getCell('B12').font = destaque;
+    const ad = ws3.getCell('C12');
+    ad.value = { formula: 'MAX(0,C10-C11)', result: o.adicionalUsd };
+    ad.font = destaque;
+    ad.numFmt = USD;
+    emoldurar(ws3, 12, 2, 3, FUNDO_TOTAL);
+    ws3.getCell('D12').value = 'e este valor que entra no Resumo';
+    ws3.getCell('D12').font = nota;
+
+    cabecalhoDe(ws3, 14, ['Dia', 'Nominal TH/s', 'Entregue TH/s', 'Falta TH/s', 'Horas na serie']);
+    let linha = 15;
+    for (const x of o.porDia) {
+      const [y, mm, dd] = x.date.split('-');
+      ws3.getCell(linha, 2).value = `${dd}/${mm}/${y}`;
+      ws3.getCell(linha, 2).font = normal;
+      const vals: [number, ExcelJS.CellValue, string][] = [
+        [3, x.nominalTh, '#,##0.0'],
+        [4, x.entregueTh, '#,##0.0'],
+        [5, { formula: `MAX(0,C${linha}-D${linha})`, result: Math.max(0, x.nominalTh - x.entregueTh) }, '#,##0.0'],
+        [6, x.horas, '#,##0'],
+      ];
+      for (const [col, valor, fmt] of vals) {
+        const c = ws3.getCell(linha, col);
+        c.value = valor;
+        c.font = normal;
+        c.numFmt = fmt;
+      }
+      emoldurar(ws3, linha, 2, 6);
+      linha += 1;
+    }
+    paragrafo(ws3, linha + 1, [
+      'A conta e pelo hashrate que chegou a pool, e nao maquina a maquina: uma maquina acima do',
+      'nominal entrega de verdade e compensa outra abaixo. O que falta para o nominal contratado,',
+      'dividido pelo nominal de uma maquina, e quantas maquinas o mes rodou a menos.',
+      '',
+      'As paradas ja sao parte dessa falta: maquina parada entrega zero. O credito delas sai do',
+      'valor da falta, e so o restante entra como linha nova. Nenhuma hora e descontada duas vezes.',
+    ]);
   }
-  paragrafo(ws3, DN + 2, [
-    'Maquina degradada consome a energia quase toda e entrega menos. Por isso este item nao e',
-    'devolucao de consumo como o credito de parada: e a parte do servico contratado que nao foi',
-    'entregue — tese diferente, e por isso vem separado.',
-    '',
-    'As janelas de queda total estao fora desta conta: aquelas horas ja entram no credito, e',
-    'maquina parada nao conta como entrega parcial. Nada aqui e cobrado duas vezes.',
-    '',
-    'A perda e medida como a fracao do nominal que faltou, vezes o tempo — uma maquina a 60% do',
-    'nominal por uma hora perde 0,4 hora-equivalente — e cada hora e valorada pelo custo horario',
-    'da propria maquina, o mesmo criterio do credito de parada.',
-  ]);
 
   // ======================================================== aba QUEDAS
   const ws4 = wb.addWorksheet('Quedas', { views: [{ showGridLines: false }] });

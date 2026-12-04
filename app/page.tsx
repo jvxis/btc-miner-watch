@@ -80,6 +80,8 @@ export default function Dashboard() {
   const cost = cur === 'BRL' ? t.costDayBrl : t.costDayUsd;
   const priceNow = cur === 'BRL' ? market.btcBrl : market.btcUsd;
   const change = cur === 'BRL' ? market.change24hBrl : market.change24hUsd;
+  const priceOther = cur === 'BRL' ? market.btcUsd : market.btcBrl;
+  const changeOther = cur === 'BRL' ? market.change24hUsd : market.change24hBrl;
   const offline = miners.filter((m) => m.status === 'offline').length;
   const degraded = miners.filter((m) => m.status === 'degraded').length;
   const recovering = miners.filter((m) => m.status === 'recovering').length;
@@ -106,7 +108,18 @@ export default function Dashboard() {
             {change >= 0 ? '▲' : '▼'}
             {Math.abs(change).toFixed(2)}%
           </span>
+          <span className="dim"> · </span>
+          <span className="hot">{fmtMoney(priceOther, other, true)}</span>{' '}
+          <span className={changeOther < 0 ? 'text-crit' : 'hot'}>
+            {changeOther >= 0 ? '▲' : '▼'}
+            {Math.abs(changeOther).toFixed(2)}%
+          </span>
         </span>
+        {market.usdBrl > 0 && (
+          <span className="dim">
+            DOLAR <span className="hot">R$ {market.usdBrl.toFixed(4).replace('.', ',')}</span>
+          </span>
+        )}
         <span className={`ml-auto ${critical > 0 ? 'text-crit blink-crit' : 'dim'}`}>
           {critical > 0 ? `${critical} ALERTA(S) CRITICO(S)` : 'SEM ALERTAS CRITICOS'}
         </span>

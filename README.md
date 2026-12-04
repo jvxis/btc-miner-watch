@@ -45,7 +45,18 @@ no fim deste documento. Este projeto contorna todas elas com um coletor local.
 - **Produção perdida**: o que a conta deixou de receber por paradas e por
   desempenho abaixo do nominal, ao lado do crédito de energia; o abatimento por
   desempenho entra como fração combinada com o fornecedor (50% por padrão)
-- **Fatura em planilha**: extrato da competência em `.xlsx`, gerado pelo app
+- **Comparação de modos de pagamento** na Carteira: o modo atual contra o outro
+  (PPS+ x PPLNS) no mesmo hashrate e nos mesmos dias, com a sorte da pool nos
+  blocos e o balanço de cada período já encerrado
+- **Comparativo das pools** (aba POOLS): quanto cada pool pagou sobre o valor
+  justo da rede pelo hashrate que recebeu, com a margem de sorte em PPLNS e o
+  que cada uma pagaria por dia com a rede de hoje
+- **Fatura em planilha**: extrato da competência em `.xlsx`, gerado pelo app, em
+  duas opções de desconto por desempenho — tempo abaixo do nominal máquina a
+  máquina, na fatia acordada, ou máquinas equivalentes que faltaram para o
+  nominal contratado; a tela mostra as duas lado a lado antes de escolher
+- **Cotação nas duas moedas**: o painel mostra o BTC em reais e em dólar, e a
+  cotação do dólar
 - **Média desde o início** da operação, contra o nominal de cada momento
 - **Blocos da pool** na aba Rede, com aviso opcional no Telegram
 - **Avisos no Telegram** em três níveis — crítico (máquina parada, fazenda
@@ -133,10 +144,11 @@ custa dinheiro justamente por não acordar ninguém.
 | `/` | F1 | Painel geral, grade de máquinas, alertas |
 | `/miners` | F2 | Tabela ordenável, filtros, ranking |
 | `/miners/[worker]` | | Ficha individual com série temporal |
-| `/wallet` | F3 | Saldo, pagamentos, contas de energia, recibos |
+| `/wallet` | F3 | Saldo, pagamentos, contas de energia, recibos, comparação de modos |
 | `/pnl` | F4 | Resultado por competência, com gráficos |
 | `/network` | F5 | Dificuldade, halving, taxas, simulador |
-| `/settings` | F6 | Energia, alertas, parâmetros por máquina |
+| `/pools` | F6 | Comparativo das pools pelo valor justo da rede |
+| `/settings` | F7 | Energia, alertas, parâmetros por máquina |
 
 ## Arquitetura
 
@@ -155,7 +167,33 @@ lib/health.ts    critérios de parada e degradação, um só para coletor e tela
 lib/notify.ts    avisos no Telegram, com memória do que já foi avisado
 lib/payback.ts   retorno do investimento por máquina, rateado pelo hashrate
 lib/market.ts    preço (CoinGecko) e rede (mempool.space), com cache e fallback
+lib/rede.ts      dificuldade e recompensa média diárias: o valor justo de 1 TH/s
+lib/comparacaoModo.ts   modo de pagamento atual contra o outro
+lib/comparacaoPools.ts  o que cada pool pagou sobre o valor justo da rede
 ```
+
+## O valor justo da rede
+
+As comparações de modo e de pool usam a mesma régua: o que 1 TH/s rendeu em
+média em cada dia, pela dificuldade e pela recompensa média dos blocos
+(subsídio + taxas), antes da taxa de qualquer pool. Dividir o que a pool pagou
+por ele tira da conta a dificuldade, as taxas da rede e o hashrate de cada dia;
+o que sobra é da pool — a taxa dela e, em PPLNS, a sorte dela com os blocos.
+Por isso períodos diferentes, em pools e modos diferentes, ficam comparáveis.
+
+Em PPLNS, um dia sozinho não diz nada. A margem de sorte mostrada é um desvio
+padrão, e encolhe com a raiz do número de blocos que a pool achou no período.
+O dia de uma troca de pool fica de fora, porque nele a fazenda se divide entre
+as duas.
+
+## Particularidades da API da AntPool
+
+**`hsLast1h` repete o hashrate de 10 minutos**, apesar do nome. A média de 1
+hora de verdade é `hsLast1hour`, que bate com `last1h` de `workers.htm`.
+
+**O último share é atualizado em lote**: todas as máquinas com o mesmo
+horário, até uns 4 minutos atrás. Com as duas pools somadas na migração, a
+etiqueta de pool de uma máquina pode ficar na pool antiga por alguns minutos.
 
 ## Limitações da API da ViaBTC que este projeto contorna
 

@@ -48,7 +48,7 @@ export const JANELA_POR_BLOCO = 14;
 /** Fatia que um modo precisa ter para o dia ser dele; abaixo disso, ha troca no meio. */
 const FATIA_DOMINANTE = 0.8;
 
-function classificar(d: DiaPago): Modo | null {
+export function classificar(d: DiaPago): Modo | null {
   const total = d.pps + d.pplns + d.solo;
   if (total <= 0) return null;
   if (d.pps / total >= FATIA_DOMINANTE) return 'pps';

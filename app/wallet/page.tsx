@@ -1,6 +1,7 @@
 'use client';
 
 import { RevenueChart } from '@/components/Charts';
+import { ComparacaoModo } from '@/components/ComparacaoModo';
 import { EnergyBills } from '@/components/EnergyBills';
 import { KeyValue, Meter, Panel, Stat } from '@/components/ui';
 import { useOverview, useWallet } from '@/lib/client';
@@ -172,6 +173,8 @@ export default function WalletPage() {
           </div>
         </Panel>
       </div>
+
+      <ComparacaoModo dados={data.comparacaoModo} price={price} cur={cur} />
 
       <Panel title="Projecao de receita" right={`media dos ultimos ${closed.length} dias fechados`}>
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
