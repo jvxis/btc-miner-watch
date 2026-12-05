@@ -32,6 +32,8 @@ import type { Settings } from './types';
 /** Taxas publicadas, usadas so enquanto o historico da conta nao basta para medir. */
 const TAXA_PADRAO: Partial<Record<PoolId, { pps: number; pplns: number }>> = {
   viabtc: { pps: 0.04, pplns: 0.02 },
+  // Painel da conta na AntPool: PPLNS 2%, FPPS 4%.
+  antpool: { pps: 0.04, pplns: 0.02 },
 };
 
 const ROTULO_PPS: Record<PoolId, string> = { viabtc: 'PPS+', antpool: 'FPPS' };

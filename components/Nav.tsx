@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect } from 'react';
+import { useRotuloPool } from '@/components/FontePool';
 import { setPhosphor, useNow, usePhosphor } from '@/lib/client';
 
 const LINKS = [
@@ -26,6 +27,7 @@ export function Nav() {
   const router = useRouter();
   const now = useNow();
   const phos = usePhosphor();
+  const pool = useRotuloPool();
 
   // Atalhos F1..F5, como nos terminais de verdade.
   useEffect(() => {
@@ -45,7 +47,7 @@ export function Nav() {
       <div className="mx-auto flex max-w-[1800px] items-center gap-3 px-3 py-2">
         <Link href="/" className="flex items-baseline gap-2 shrink-0">
           <span className="font-display text-xl hot leading-none">MINER-WATCH</span>
-          <span className="hidden text-[0.6rem] dimmer sm:inline">v1.0 · VIABTC</span>
+          <span className="hidden text-[0.6rem] dimmer sm:inline">v1.0 · {pool.toUpperCase()}</span>
         </Link>
 
         <div className="ml-auto flex items-center gap-3 text-[0.68rem]">

@@ -260,6 +260,19 @@ export default function SettingsPage() {
                 onChange={(e) => set('fixedMonthlyCostBrl', Number(e.target.value))}
               />
             </Field>
+            <Field
+              label="Modelo de participacao (% para o host)"
+              hint="parte da producao que o host levaria em vez de cobrar a energia — base da simulacao no painel e do aviso de quando ela compensa"
+            >
+              <input
+                type="number"
+                step="1"
+                min="1"
+                max="99"
+                value={s.hostParticipacaoPct}
+                onChange={(e) => set('hostParticipacaoPct', Number(e.target.value))}
+              />
+            </Field>
             <Field label="Moeda principal" hint="usada nos cartoes do painel">
               <select
                 value={s.primaryCurrency}

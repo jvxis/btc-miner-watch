@@ -18,12 +18,12 @@ import type { Settings } from './types';
  */
 
 /**
- * Dias que a data do ganho anda a frente do dia minerado. A ViaBTC grava no
- * dia minerado. O da AntPool ainda nao foi confirmado; se ela gravar no dia
- * do credito, isto vira 1.
+ * Dias que a data do ganho anda a frente do dia minerado. As duas gravam no
+ * dia minerado: um dia com ganho na pool nova, quando no anterior ainda nao
+ * havia maquina nenhuma la, mostra isso.
  */
 const ATRASO_DIAS: Record<PoolId, number> = { viabtc: 0, antpool: 0 };
-const ATRASO_MEDIDO: Record<PoolId, boolean> = { viabtc: true, antpool: false };
+const ATRASO_MEDIDO: Record<PoolId, boolean> = { viabtc: true, antpool: true };
 
 /** Fracao do dia vista pelo coletor para o hashrate do dia valer. */
 const COBERTURA_DIA = 0.5;
@@ -130,12 +130,15 @@ export async function compararPools(settings: Settings): Promise<ComparacaoPools
     };
     const semConta = (fora: string): DiaPool => ({ ...base, th: null, justoSats: null, pct: null, fora });
 
+    // Dia pago por duas pools e o da troca: cada uma teve a fazenda so parte
+    // dele, e o dia da pool (em UTC) nao bate com o dia local do hashrate
+    // gravado. Nenhuma media diaria representa isso.
+    if ((poolsDoDia.get(g.dia)?.size ?? 0) > 1) return semConta('fazenda dividida entre as pools');
     // Hashrate do dia: o gravado por pool, quando o coletor viu o bastante;
-    // senao, o da fazenda inteira, mas so se a pool foi a unica a pagar o dia.
+    // senao, o da fazenda inteira, ja que a pool foi a unica a pagar o dia.
     let th: number | null = null;
     const proprio = porPool.get(g.pool)?.get(g.dia);
     if (proprio && proprio.amostras / leiturasPorDia >= COBERTURA_DIA) th = proprio.th;
-    else if ((poolsDoDia.get(g.dia)?.size ?? 0) > 1) return semConta('fazenda dividida entre as pools');
     else {
       const e = entrega.get(g.dia);
       if (!e || e.amostras / leiturasPorDia < COBERTURA_DIA) return semConta('coletor parado boa parte do dia');

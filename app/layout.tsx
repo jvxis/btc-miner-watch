@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import { IBM_Plex_Mono, VT323 } from 'next/font/google';
 import './globals.css';
+import { FonteRodape } from '@/components/FontePool';
 import { Nav } from '@/components/Nav';
 
 const plex = IBM_Plex_Mono({
@@ -47,7 +48,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           <footer className="mx-auto w-full max-w-[1800px] px-3 pb-6 pt-2 text-[0.62rem] dimmer">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-phos/15 pt-2">
               <span>MINER-WATCH · TERMINAL DE MONITORACAO DE MINERACAO</span>
-              <span className="hidden sm:inline">FONTE: VIABTC POOL API · MEMPOOL.SPACE · COINGECKO</span>
+              <FonteRodape />
               <span className="ml-auto caret">PRONTO</span>
             </div>
           </footer>

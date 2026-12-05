@@ -33,6 +33,7 @@ export const DEFAULT_SETTINGS: Settings = {
   fixedMonthlyCostBrl: 0,
   referenceJPerTh: DEFAULT_J_PER_TH,
   performanceSplitPct: 50,
+  hostParticipacaoPct: 50,
   miningStartedAt: null,
   telegramBlocks: false,
   telegramToken: '',

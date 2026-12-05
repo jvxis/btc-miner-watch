@@ -19,8 +19,19 @@ import { pollStatus } from './poller';
 import { paybackDe, retornoMedido } from './payback';
 import { getSettings, minerConfig, minerCost, syncMiners } from './settings';
 import type { Alert, FleetTotals, MediaDesdeInicio, MinerView, OverviewPayload, Settings } from './types';
-import { lerGrafico, lerMaquinas, modosAtivos, poolPrincipal, poolsAtivas, poolsDisponiveis, rotuloFonte } from './pools';
+import {
+  lerGrafico,
+  lerMaquinas,
+  modosAtivos,
+  poolPrincipal,
+  poolsAtivas,
+  poolsConfiguradas,
+  poolsDisponiveis,
+  rotuloFonte,
+} from './pools';
 import { diasFechados, janelaDeReceita } from './pools/modo';
+import { POOL_LABEL, type PoolProvider } from './pools/types';
+import { rendimentoAtual } from './rendimento';
 
 const median = (xs: number[]): number => {
   if (xs.length === 0) return 0;
@@ -108,14 +119,36 @@ function mediaDesdeInicio(settings: Settings, now: number): MediaDesdeInicio | n
   };
 }
 
+/**
+ * Saldo e receita acumulada das pools com chave que estao fora da selecao — a
+ * antiga, depois de uma troca. Continuam sendo dinheiro da fazenda, mas mudam
+ * pouco, e a ViaBTC chega a levar 20 s por chamada: 10 minutos de memoria.
+ */
+const memoForaDaSelecao = new Map<string, { at: number; valor: unknown }>();
+const MEMO_FORA_MS = 10 * 60_000;
+
+async function lembrar<T>(chave: string, ler: () => Promise<T>): Promise<T> {
+  const m = memoForaDaSelecao.get(chave);
+  if (m && Date.now() - m.at < MEMO_FORA_MS) return m.valor as T;
+  const valor = await ler();
+  memoForaDaSelecao.set(chave, { at: Date.now(), valor });
+  return valor;
+}
+
 export async function buildOverview(): Promise<OverviewPayload> {
   const escolha = getSettings();
   const ativas = poolsAtivas(escolha);
+  const idsAtivas = new Set(ativas.map((p) => p.id));
+  const comChave = poolsConfiguradas();
+  // Receita acumulada e saldo somam toda pool com chave, como na Carteira.
+  const contabeis = comChave.length > 0 ? comChave : ativas;
+  const ler = <T,>(p: PoolProvider, nome: string, f: () => Promise<T>): Promise<T | null> =>
+    (idsAtivas.has(p.id) ? f() : lembrar(`${p.id}:${nome}`, f)).catch(() => null);
   const [{ workers, account }, market, resumos, contas] = await Promise.all([
     lerMaquinas(escolha),
     fetchMarket(),
-    Promise.all(ativas.map((p) => p.profitSummary().catch(() => null))),
-    Promise.all(ativas.map((p) => p.account().catch(() => null))),
+    Promise.all(contabeis.map((p) => ler(p, 'resumo', () => p.profitSummary()))),
+    Promise.all(contabeis.map((p) => ler(p, 'conta', () => p.account()))),
   ]);
 
   const settings: Settings = syncMiners(workers.map((w) => ({ worker: w.name, hashing: w.h10m > 0 })));
@@ -133,13 +166,17 @@ export async function buildOverview(): Promise<OverviewPayload> {
   const fleet1h = workers.reduce((s, w) => s + w.h1h, 0);
   const fleet10m = workers.reduce((s, w) => s + w.h10m, 0);
   const modos = modosAtivos(settings);
-  const { btcPerThDay } = revenuePerThDay(
-    fleet1h,
-    days,
-    janelaDeReceita(modos),
-    market.difficulty,
-    market.blockHeight,
-  );
+  // Rendimento de agora: valor justo da rede de hoje vezes a fracao da pool e
+  // do modo atuais. A media do que a pool pagou nos ultimos dias so fica de
+  // reserva: depois de uma troca de pool ou de modo, ela arrasta o periodo
+  // anterior por semanas e mostra um resultado que a operacao ja nao tem.
+  const rend = await rendimentoAtual(settings).catch((e: Error) => {
+    console.error('[miner-watch] rendimento pela rede indisponivel:', e.message);
+    return null;
+  });
+  const btcPerThDay = rend
+    ? rend.satsPorThDia / 1e8
+    : revenuePerThDay(fleet1h, days, janelaDeReceita(modos), market.difficulty, market.blockHeight).btcPerThDay;
 
   const medianH = median(workers.map((w) => w.h1h).filter((h) => h > 0));
   /** Ritmo de 24h produzindo de cada maquina, inclusive das paradas agora. */
@@ -315,6 +352,16 @@ export async function buildOverview(): Promise<OverviewPayload> {
         ? (costDayUsd / market.btcUsd / revenueDayBtc) * 100
         : 0,
     satsPerThDay: btcPerThDay * 1e8,
+    rendimento: rend
+      ? {
+          fonte: rend.fonte,
+          fracaoPct: rend.fracao * 100,
+          pool: POOL_LABEL[rend.pool],
+          rotulo: rend.rotulo,
+          dias: rend.dias,
+          minDias: rend.minDias,
+        }
+      : { fonte: 'historico', fracaoPct: null, pool: null, rotulo: null, dias: 0, minDias: 0 },
     hashpriceUsd: btcPerThDay * 1000 * market.btcUsd,
     breakevenBtcUsd: revenueDayBtc > 0 ? costDayUsd / revenueDayBtc : 0,
     breakevenBtcBrl: revenueDayBtc > 0 ? costDayBrl / revenueDayBtc : 0,
@@ -407,15 +454,17 @@ export async function buildOverview(): Promise<OverviewPayload> {
 
   // O alerta segue o mesmo lucro do painel, para card e alerta nunca
   // discordarem: depois da volta de uma parada ele some na hora, e durante uma
-  // parada longa de parte da fazenda aparece, porque o prejuizo e real.
+  // parada longa de parte da fazenda aparece, porque o prejuizo e real. E
+  // aviso, nao critico: e assunto financeiro, sem nada a fazer na hora —
+  // critico fica para maquina parada e pool fora do ar.
   const faltaBrl = -profitDayBrl;
   if (faltaBrl > 0) {
     alerts.push({
       id: 'negative',
-      level: 'critical',
+      level: 'warning',
       worker: null,
       title: 'Operacao no prejuizo',
-      detail: `Custo de energia acima da receita em ${faltaBrl.toFixed(2)} BRL/dia, no ritmo das ultimas 24 horas`,
+      detail: `Custo de energia acima da receita em ${faltaBrl.toFixed(2)} BRL/dia, no rendimento de hoje da rede e da pool`,
       since: now,
     });
   }

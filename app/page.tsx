@@ -17,10 +17,11 @@ import {
   fmtSats,
 } from '@/lib/format';
 import { janelaDeReceita } from '@/lib/pools/modo';
-import type { MediaDesdeInicio, MediaJanela } from '@/lib/types';
+import { Participacao } from '@/components/Participacao';
+import type { FleetTotals, MediaDesdeInicio, MediaJanela } from '@/lib/types';
 
 const RITMO_24H =
-  'Projecao no ritmo das ultimas 24 horas de cada maquina produzindo; maquina parada agora conta zero. Depois da volta, o numero se recupera na hora';
+  'Projecao no ritmo das ultimas 24 horas de cada maquina produzindo, ao rendimento de hoje da rede e da pool atual; maquina parada agora conta zero. Depois da volta, o numero se recupera na hora';
 
 /**
  * Media de janela longa, com a cobertura declarada quando ela nao fecha.
@@ -45,6 +46,18 @@ function rotuloDesdeInicio(m: MediaDesdeInicio | null, inicio: number | null): s
   return `Desde ${new Date(m.from).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}`;
 }
 
+/** De onde saiu o rendimento por TH/s, para a dica do painel. */
+function origemRendimento(t: FleetTotals, janelaDias: number): string {
+  const r = t.rendimento;
+  if (r.fonte === 'historico' || r.fracaoPct === null) {
+    return `Pago pela pool sobre o que a fazenda entregou nos ultimos ${janelaDias} dias fechados`;
+  }
+  const base = `Valor justo da rede de hoje x ${r.fracaoPct.toFixed(1)}%`;
+  return r.fonte === 'medida'
+    ? `${base}, medido nos ${r.dias} dias em ${r.pool} ${r.rotulo}`
+    : `${base}, pela taxa publicada da ${r.pool} em ${r.rotulo} — passa a ser o medido com ${r.minDias} dias inteiros (${r.dias} ate agora)`;
+}
+
 export default function Dashboard() {
   const { data, error, isLoading } = useOverview();
   const now = useNow();
@@ -64,7 +77,7 @@ export default function Dashboard() {
     return (
       <div className="space-y-1 py-10 font-mono text-sm dim">
         <p>MINER-WATCH · INICIALIZANDO…</p>
-        <p>CONECTANDO A VIABTC POOL API</p>
+        <p>CONECTANDO A POOL</p>
         <p>LENDO SENSORES DAS MAQUINAS</p>
         <p className="caret">AGUARDE</p>
       </div>
@@ -350,6 +363,9 @@ export default function Dashboard() {
         </div>
       </Panel>
 
+      {/* -------------------------------------------------- modelo de participacao */}
+      <Participacao t={t} market={market} pctHost={settings.hostParticipacaoPct} cur={cur} />
+
       {/* -------------------------------------------------- economia */}
       <div className="grid gap-4 lg:grid-cols-4">
         <Panel title="Economia da mineracao" className="lg:col-span-2">
@@ -358,7 +374,7 @@ export default function Dashboard() {
               <KeyValue
                 k="Sats por TH/dia"
                 v={fmtNum(t.satsPerThDay, 0)}
-                hint={`Pago pela pool sobre o que a fazenda entregou nos ultimos ${janelaDeReceita(data.pools.modos)} dias fechados`}
+                hint={origemRendimento(t, janelaDeReceita(data.pools.modos))}
               />
               <KeyValue k="Hashprice" v={`${fmtMoney(t.hashpriceUsd, 'USD')} /PH/dia`} />
               <KeyValue k="Custo por BTC minerado" v={fmtMoney(t.costPerBtcBrl, 'BRL', true)} />

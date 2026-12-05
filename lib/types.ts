@@ -103,6 +103,12 @@ export interface Settings {
    * menos, e a causa pode estar dos dois lados. Vale o que for combinado.
    */
   performanceSplitPct: number;
+  /**
+   * Modelo alternativo de hospedagem: em vez de pagar a energia, o host fica
+   * com esta parte da producao, em %. Usado na simulacao e no aviso de quando
+   * esse modelo passa a render mais.
+   */
+  hostParticipacaoPct: number;
   /** primeiro dia de mineracao da fazenda, para o payback alcancar o inicio */
   miningStartedAt: number | null;
   /**
@@ -318,6 +324,20 @@ export interface FleetTotals {
   burnPct: number;
   /** satoshis por TH/s por dia */
   satsPerThDay: number;
+  /**
+   * De onde saiu o rendimento por TH/s. 'medida' e 'publicada': valor justo
+   * da rede de hoje vezes a fracao da pool e do modo atuais (medida no
+   * periodo atual, ou a taxa publicada ate ele ter dias). 'historico': o que a
+   * pool pagou nos ultimos dias fechados, quando faltam dados da rede.
+   */
+  rendimento: {
+    fonte: 'medida' | 'publicada' | 'historico';
+    fracaoPct: number | null;
+    pool: string | null;
+    rotulo: string | null;
+    dias: number;
+    minDias: number;
+  };
   /** USD por PH/s por dia */
   hashpriceUsd: number;
   breakevenBtcUsd: number;

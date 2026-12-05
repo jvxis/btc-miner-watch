@@ -29,6 +29,10 @@ import { avisosAbertos, despacharAvisos, sendTelegram, type Aviso } from './noti
 import { lerGrafico, lerMaquinas, modoDaPool, poolPrincipal, poolsConfiguradas, rotuloFonte } from './pools';
 import { avisoDeBloco } from './pools/modo';
 import { getSettings, minerConfig, syncMiners } from './settings';
+import { fmtNum } from './format';
+import { simularParticipacao } from './participacao';
+import { participacaoHoje } from './participacaoConta';
+import type { Settings } from './types';
 
 export interface PollStatus {
   ok: boolean;
@@ -91,6 +95,75 @@ const lastStatus = new Map<string, string>();
  * problema sobreviva ao ciclo seguinte.
  */
 const ciclosParada = new Map<string, number>();
+
+const ID_PARTICIPACAO = 'participacao';
+
+/**
+ * Margem para o aviso abrir: o BTC precisa estar 5% abaixo do preco de virada.
+ * Fecha so quando volta a ficar acima dele. Sem essa folga, o preco oscilando
+ * em volta da virada mandaria um aviso a cada hora.
+ */
+const PARTICIPACAO_FOLGA = 0.95;
+
+/** Ultima avaliacao do modelo de participacao; nulo ate a primeira. */
+let participacao: { aberta: boolean; aviso: Aviso | null } | null = null;
+
+/**
+ * O modelo de participacao (o host fica com parte da producao em vez de cobrar
+ * a energia) rende mais que pagar a energia?
+ *
+ * Usa a mesma projecao do painel: o ritmo de 24h das maquinas, ao rendimento
+ * de hoje da rede e da pool. A escolha depende do preco do BTC, entao o aviso
+ * abre abaixo do preco de virada e fecha quando ele volta a ficar acima.
+ */
+async function avaliarParticipacao(settings: Settings): Promise<void> {
+  const { buildOverview } = await import('./metrics');
+  const ov = await buildOverview();
+  const pct = settings.hostParticipacaoPct;
+  const hoje = participacaoHoje(ov.totals, ov.market.usdBrl, pct);
+  const usd = ov.market.btcUsd;
+  if (!hoje || usd <= 0) return; // sem conta possivel: fica como estava
+
+  const antes = participacao ? participacao.aberta : avisosAbertos().has(ID_PARTICIPACAO);
+  let aberta = antes;
+  if (!antes && usd < hoje.viradaUsd * PARTICIPACAO_FOLGA) aberta = true;
+  else if (antes && usd >= hoje.viradaUsd) aberta = false;
+  if (!aberta) {
+    participacao = { aberta: false, aviso: null };
+    return;
+  }
+
+  // O texto so e enviado quando o aviso abre; depois disso, so segura o id.
+  let historico = '';
+  try {
+    const sim = await simularParticipacao(settings);
+    if (sim.desde && sim.meses.length > 0) {
+      const d = sim.total.diferenca;
+      historico =
+        `\n\nDesde ${sim.desde.slice(5, 7)}/${sim.desde.slice(0, 4)}, a participacao teria deixado ` +
+        `${fmtNum(Math.abs(Math.round(d)))} sats a ${d >= 0 ? 'mais' : 'menos'} que pagar a energia.`;
+    }
+  } catch {
+    // o historico e complemento; o aviso sai sem ele
+  }
+  const usdFmt = (v: number) => `US$ ${fmtNum(Math.round(v))}`;
+  participacao = {
+    aberta: true,
+    aviso: {
+      id: ID_PARTICIPACAO,
+      texto:
+        `💡 MODELO DE ${pct}% PARA O HOST RENDE MAIS AGORA\n\n` +
+        `Com o BTC a ${usdFmt(usd)} e a rede de hoje:\n` +
+        `  pagando a energia:  sobram ${fmtNum(Math.round(hoje.sobraEnergiaDia))} sats/dia\n` +
+        `  entregando ${pct}%:   sobram ${fmtNum(Math.round(hoje.sobraParticipacaoDia))} sats/dia ` +
+        `(+${fmtNum(Math.round(hoje.diferencaDia))})\n\n` +
+        `Pagar a energia so volta a render mais com o BTC acima de ${usdFmt(hoje.viradaUsd)} ` +
+        `(R$ ${fmtNum(Math.round(hoje.viradaBrl))}).` +
+        historico,
+      textoFim: `🔵 Pagar a energia voltou a render mais que o modelo de ${pct}% para o host. Os numeros estao no card do painel.`,
+    },
+  };
+}
 
 export async function pollOnce(): Promise<PollStatus> {
   const prev = pollStatus();
@@ -506,6 +579,21 @@ export async function pollOnce(): Promise<PollStatus> {
       } catch (e) {
         console.error('[miner-watch] falha ao ler dados da rede:', (e as Error).message);
       }
+    }
+
+    // Modelo de participacao: avaliado a cada hora, segurado entre avaliacoes.
+    if (tick === 1 || tick % 60 === 0) {
+      try {
+        await avaliarParticipacao(settings);
+      } catch (e) {
+        console.error('[miner-watch] falha ao avaliar o modelo de participacao:', (e as Error).message);
+      }
+    }
+    if (participacao?.aviso) avisos.push(participacao.aviso);
+    // Antes da primeira avaliacao (logo depois de reiniciar), o aviso que ja
+    // estava aberto continua aberto: sem isto sairia um "voltou" falso.
+    else if (participacao === null && avisosAbertos().has(ID_PARTICIPACAO)) {
+      avisos.push({ id: ID_PARTICIPACAO, texto: '' });
     }
 
     await despacharAvisos(settings, avisos);

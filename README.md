@@ -36,6 +36,16 @@ no fim deste documento. Este projeto contorna todas elas com um coletor local.
 - **Lucro projetado estável**: receita, lucro e payback valem o ritmo das
   últimas 24 horas de cada máquina produzindo, então uma parada curta não faz a
   fazenda parecer no prejuízo depois que volta; máquina parada conta zero
+- **Rendimento de hoje, não do mês passado**: cada TH/s rende o valor justo da
+  rede de hoje vezes a fração que a pool e o modo atuais entregam — medida nos
+  próprios dias quando o período atual já tem dias bastantes (7 por share, 14
+  em PPLNS), senão a taxa publicada. Uma troca de pool ou de modo não arrasta o
+  período anterior, e uma mudança de dificuldade aparece no mesmo dia
+- **Modelo de participação**: e se, em vez de pagar a energia, o host ficasse
+  com parte da produção (50% por padrão)? O card compara os dois no ritmo de
+  hoje, mostra o preço do BTC em que eles empatam e simula a operação inteira
+  mês a mês; o Telegram avisa quando a participação passa a render mais e
+  quando deixa de render
 - **Duas pools**: ViaBTC, AntPool ou as duas somadas durante uma migração,
   escolhidas na tela de configurações; workers que a pool lista mas não são
   máquinas da fazenda podem ser ignorados
@@ -131,6 +141,12 @@ São três níveis, do mais urgente ao mais silencioso:
 | degradação | uma máquina abaixo do esperado **e** a fazenda abaixo do limite dela, ambos além do tempo configurado |
 | crônico | a média da janela (24h por padrão) abaixo do limite da fazenda, com alguma máquina degradada há o mesmo tempo |
 
+Fora dos três níveis, há um aviso financeiro: quando o modelo de participação
+passa a render mais que pagar a energia. Ele abre com o BTC 5% abaixo do preço
+de virada e fecha quando o preço volta para cima dele — a folga evita uma
+mensagem a cada oscilação. O prejuízo do dia aparece no painel como aviso, não
+como crítico: é assunto financeiro, sem nada a fazer na hora.
+
 A degradação de uma máquina isolada não vira mensagem: uma unidade oscilando é
 rotina e fica no painel. O que interrompe alguém é o conjunto caindo. O aviso
 crônico existe porque os outros dois reagem a mudança — nenhum dispara quando a
@@ -170,6 +186,8 @@ lib/market.ts    preço (CoinGecko) e rede (mempool.space), com cache e fallback
 lib/rede.ts      dificuldade e recompensa média diárias: o valor justo de 1 TH/s
 lib/comparacaoModo.ts   modo de pagamento atual contra o outro
 lib/comparacaoPools.ts  o que cada pool pagou sobre o valor justo da rede
+lib/rendimento.ts       quanto 1 TH/s rende agora, na pool e no modo atuais
+lib/participacao.ts     simulação do modelo de participação do host
 ```
 
 ## O valor justo da rede
