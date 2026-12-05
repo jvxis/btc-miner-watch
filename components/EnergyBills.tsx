@@ -105,6 +105,8 @@ interface BillView {
   invoiceSats: number | null;
   costSource: 'pago' | 'faturado' | 'estimado' | 'nenhum';
   costSats: number;
+  /** parcela do custo do trecho ja decorrido; igual a costSats num mes fechado */
+  costAccruedSats: number;
   cashSats: number;
   creditAppliedUsd: number | null;
   creditAppliedMonth: string | null;
@@ -956,7 +958,11 @@ export function EnergyBills({
   const totalPago = lancados.reduce((a, b) => a + b.satsPaid, 0);
 
   const comparaveis = lancados.filter((b) => b.minedSats > 0);
-  const pagoComparavel = comparaveis.reduce((a, b) => a + b.satsPaid, 0);
+  // O mes em curso foi pago inteiro, adiantado, mas minerou so os dias ja
+  // passados: entra na comparacao so a parte do pagamento desses dias.
+  const pagoAteHoje = (b: BillView): number =>
+    b.partial && b.costSats > 0 ? b.satsPaid * Math.min(1, b.costAccruedSats / b.costSats) : b.satsPaid;
+  const pagoComparavel = comparaveis.reduce((a, b) => a + pagoAteHoje(b), 0);
   const totalMinerado = comparaveis.reduce((a, b) => a + b.minedSats, 0);
   const mediaBurn = totalMinerado > 0 ? (pagoComparavel / totalMinerado) * 100 : null;
   const semProducao = lancados.length - comparaveis.length;
@@ -1618,12 +1624,18 @@ export function EnergyBills({
               <span className="dim">Cobranca lancada: </span>
               <span className="hot">{fmtNum(emCurso.satsPaid)} sats</span>
               <span className="dim"> — diferenca de </span>
-              <span className={Math.abs(emCurso.satsPaid - est.sats) / est.sats > 0.1 ? 'text-warn' : 'hot'}>
-                {emCurso.satsPaid >= est.sats ? '+' : ''}
-                {fmtNum(emCurso.satsPaid - est.sats)} sats (
-                {(((emCurso.satsPaid - est.sats) / est.sats) * 100).toFixed(1)}%)
+              {/* A fatura e do mes inteiro: compara com a projecao do mes fechado,
+                  nao com o trecho ja decorrido. */}
+              <span
+                className={
+                  Math.abs(emCurso.satsPaid - est.fullMonthSats) / est.fullMonthSats > 0.1 ? 'text-warn' : 'hot'
+                }
+              >
+                {emCurso.satsPaid >= est.fullMonthSats ? '+' : ''}
+                {fmtNum(emCurso.satsPaid - est.fullMonthSats)} sats (
+                {(((emCurso.satsPaid - est.fullMonthSats) / est.fullMonthSats) * 100).toFixed(1)}%)
               </span>
-              <span className="dim"> frente ao estimado.</span>
+              <span className="dim"> frente ao estimado para o mes inteiro.</span>
             </p>
           )}
         </div>
@@ -1829,10 +1841,16 @@ export function EnergyBills({
               const pago = b.costSource === 'pago';
               const faturado = b.costSource === 'faturado';
               const usandoEstimativa = !pago && b.costSats > 0;
-              const custoSats = b.costSats;
+              // No mes em curso a fatura e do mes inteiro (paga adiantada), mas o
+              // minerado e so dos dias ja passados: sobra e consumo usam a
+              // parcela do custo correspondente ao trecho decorrido.
+              const custoSats = b.partial ? b.costAccruedSats : b.costSats;
               const sobra = b.minedSats > 0 && custoSats > 0 ? b.minedSats - custoSats : null;
               const consumo = b.minedSats > 0 && custoSats > 0 ? (custoSats / b.minedSats) * 100 : null;
-              const dif = b.satsPaid > 0 && b.estimate ? ((b.satsPaid - b.estimate.sats) / b.estimate.sats) * 100 : null;
+              const dif =
+                b.satsPaid > 0 && b.estimate
+                  ? ((b.satsPaid - b.estimate.fullMonthSats) / b.estimate.fullMonthSats) * 100
+                  : null;
               // Cada competencia tem o seu proprio credito por indisponibilidade.
               const credito = b.downtime;
 
@@ -1851,7 +1869,7 @@ export function EnergyBills({
                       )}
                       {b.invoiceUsd === null && dif !== null && (
                         <div className={`text-[0.6rem] ${Math.abs(dif) > 10 ? 'text-warn' : 'dimmer'}`}>
-                          est. {fmtNum(est!.sats)} ({dif >= 0 ? '+' : ''}
+                          est. {fmtNum(est!.fullMonthSats)} ({dif >= 0 ? '+' : ''}
                           {dif.toFixed(0)}%)
                         </div>
                       )}

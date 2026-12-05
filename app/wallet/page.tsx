@@ -51,10 +51,17 @@ export default function WalletPage() {
   const dailyCostCur = cur === 'BRL' ? dailyCost : dailyCost / (market.usdBrl || 1);
   const toCur = (brlValue: number) => (cur === 'BRL' ? brlValue : brlValue / (market.usdBrl || 1));
 
-  // Media dos dias fechados: a janela cresce quando a receita depende de bloco.
+  // A projecao e a mesma do painel: o ritmo de 24h das maquinas ao rendimento
+  // de hoje da rede e da pool atual. A media dos dias fechados so fica de
+  // reserva enquanto o painel nao carregou: depois de uma troca de pool ou de
+  // modo, ela arrasta o periodo anterior por semanas.
   const modos: ModoPagamento[] = data.modos ?? [];
   const closed = diasFechados(days, janelaDeReceita(modos), new Date().toLocaleDateString('sv-SE'));
-  const avgBtc = closed.length ? closed.reduce((s, d) => s + d.total, 0) / closed.length : 0;
+  const ritmoBtc = overview?.totals.revenueDayBtc ?? 0;
+  const avgBtc =
+    ritmoBtc > 0 ? ritmoBtc : closed.length ? closed.reduce((s, d) => s + d.total, 0) / closed.length : 0;
+  const origemProjecao =
+    ritmoBtc > 0 ? 'rendimento de hoje da rede e da pool' : `media dos ultimos ${closed.length} dias fechados`;
 
   const ultimos30 = days.slice(0, 30);
   const btc30 = ultimos30.reduce((s, d) => s + d.total, 0);
@@ -176,7 +183,7 @@ export default function WalletPage() {
 
       <ComparacaoModo dados={data.comparacaoModo} price={price} cur={cur} />
 
-      <Panel title="Projecao de receita" right={`media dos ultimos ${closed.length} dias fechados`}>
+      <Panel title="Projecao de receita" right={origemProjecao}>
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
           {projections.map((p) => {
             const revenue = p.btc * price;
@@ -200,8 +207,9 @@ export default function WalletPage() {
           })}
         </div>
         <p className="mt-2 text-[0.62rem] dimmer">
-          Projecao a preco de hoje ({fmtMoney(price, cur, true)}/BTC) e dificuldade atual. Cada ajuste de dificuldade e
-          cada variacao do cambio muda estes numeros.
+          Projecao a preco de hoje ({fmtMoney(price, cur, true)}/BTC), com o ritmo de 24h das maquinas e o rendimento
+          de hoje da rede e da pool — a mesma do painel. Cada ajuste de dificuldade e cada variacao do cambio muda estes
+          numeros.
         </p>
       </Panel>
 
