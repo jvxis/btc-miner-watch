@@ -6,7 +6,7 @@ import {
   redeDias,
   type JanelaDeBlocos,
 } from './db';
-import { modoDaPool, poolPrincipal } from './pools';
+import { modoDaPool, poolPrincipal, POOLS } from './pools';
 import { classificar } from './pools/modo';
 import type { PoolId } from './pools/types';
 import { blocosPorThDia, valorJustoPorTh } from './rede';
@@ -155,6 +155,14 @@ export function compararModos(settings: Settings): ComparacaoModo | ComparacaoIn
 
   const inicio = ganhos[0].date;
   const entrega = entregaMediaDiaria(inicio);
+  // Dia pago tambem por outra pool e o da troca: esta so teve a fazenda parte
+  // dele, mas o hashrate gravado e o da fazenda inteira no dia. Contado, ele
+  // compara meio dia recebido com um dia inteiro do outro modo.
+  const dividido = new Set(
+    (Object.keys(POOLS) as PoolId[])
+      .filter((p) => p !== pool)
+      .flatMap((p) => ganhosDaPool(p).filter((g) => g.total > 0).map((g) => g.date)),
+  );
   const rede = redeDias(somarDias(inicio, -JANELA_HASH_POOL));
   const slug = provedor.mempoolSlug;
   const janela = JANELA_PAGAMENTO[pool];
@@ -198,7 +206,7 @@ export function compararModos(settings: Settings): ComparacaoModo | ComparacaoIn
   }
 
   const base: Base[] = ganhos.map((g) => {
-    const e = entrega.get(g.date);
+    const e = dividido.has(g.date) ? undefined : entrega.get(g.date);
     const r = rede.get(g.date);
     const hp = hashDaPool(g.date);
     const temBlocos = blocosValidosDesde !== null && g.date >= blocosValidosDesde;
@@ -345,7 +353,11 @@ export function compararModos(settings: Settings): ComparacaoModo | ComparacaoIn
   if (!r) {
     return {
       ok: false,
-      motivo: `Nenhum dia em ${modo.rotulo} com hashrate e dados da rede suficientes ainda.`,
+      motivo:
+        `Nenhum dia em ${modo.rotulo} com hashrate e dados da rede suficientes ainda.` +
+        ([...dividido].some((d) => d >= modo.desde)
+          ? ' O dia da troca de pool fica de fora, porque nele a fazenda fica dividida entre as duas; a conta comeca no primeiro dia inteiro na pool nova.'
+          : ''),
       anteriores,
     };
   }
